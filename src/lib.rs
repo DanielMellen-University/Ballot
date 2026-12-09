@@ -1,7 +1,11 @@
 //! Ballot is a distributed key-value store written in Rust that uses Raft.
 //!
-//! The crate is a skeleton for now. See `DESIGN.md`, `ROADMAP.md` and
-//! `BACKLOG.md` for the plan.
+//! - [`types`] has the numbers Raft works with: terms, log indexes and node ids.
+//! - [`log`] has log entries and the commands they carry.
+//! - [`storage`] has the trait a node saves everything through, plus an
+//!   in-memory backend.
+//!
+//! See `DESIGN.md`, `ROADMAP.md` and `BACKLOG.md` for the plan.
 
 pub mod log;
 pub mod storage;
