@@ -33,11 +33,11 @@ These decisions only change if Daniel changes them. The order of backlog items c
    - Simulated network: one process passes messages between nodes and can drop, delay and reorder them or split the cluster into partitions, using a fixed random seed. The same seed replays the same message order every run, so a failure can be reproduced exactly.
    - Real TCP: the same messages over TCP sockets, for running nodes on Ghost and battlestation.
 10. **Storage.** A storage trait covers the log, saved term and vote, snapshots and KV data. It starts with an in-memory stand-in, and Bedrock is plugged in later.
-    - `Storage` in `src/storage` is the only way node code touches saved data. It has four groups of calls: the hard state (term and vote), the log (append, read, look up a term, cut off a tail), the snapshot (save and load) and the KV data (get, put, delete, list, replace).
-    - The log starts at index 1. Index 0 has term 0, and the last index a snapshot covers keeps the snapshot's term, so the entry before any batch a leader sends always has a known term.
-    - Appends must follow the last entry with no gaps, and terms in the log never go down. Bad input is rejected before anything changes.
-    - Saving a snapshot drops the entries it covers. If the log has the snapshot's last entry with the same term, the entries after it stay; otherwise the whole log is cleared, because it no longer agrees with the snapshot.
-    - `MemStorage` keeps all of this in memory. The tests in `tests/storage.rs` only call the trait, so the Bedrock backend can run the same checks by adding one line.
+   - `Storage` in `src/storage` is the only way node code touches saved data. It has four groups of calls: the hard state (term and vote), the log (append, read, look up a term, cut off a tail), the snapshot (save and load) and the KV data (get, put, delete, list, replace).
+   - The log starts at index 1. Index 0 has term 0, and the last index a snapshot covers keeps the snapshot's term, so the entry before any batch a leader sends always has a known term.
+   - Appends must follow the last entry with no gaps, and terms in the log never go down. Bad input is rejected before anything changes.
+   - Saving a snapshot drops the entries it covers. If the log has the snapshot's last entry with the same term, the entries after it stay; otherwise the whole log is cleared, because it no longer agrees with the snapshot.
+   - `MemStorage` keeps all of this in memory. The tests in `tests/storage.rs` only call the trait, so the Bedrock backend can run the same checks by adding one line.
 
 ## Dependencies
 
