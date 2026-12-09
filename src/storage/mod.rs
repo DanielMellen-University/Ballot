@@ -27,6 +27,24 @@ pub struct HardState {
     pub voted_for: Option<NodeId>,
 }
 
+/// Where a snapshot ends in the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotMeta {
+    /// Index of the last entry the snapshot includes.
+    pub last_index: LogIndex,
+    /// Term of that entry.
+    pub last_term: Term,
+}
+
+/// A saved copy of the state machine that replaces the log up to
+/// `meta.last_index`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    pub meta: SnapshotMeta,
+    /// The state machine contents, encoded by whoever made the snapshot.
+    pub data: Vec<u8>,
+}
+
 /// Everything a Raft node needs to keep.
 pub trait Storage {
     /// Returns the saved term and vote. A fresh store returns term zero and no vote.
@@ -59,4 +77,13 @@ pub trait Storage {
     /// this when its log disagrees with the leader's. Entries inside the
     /// snapshot can't be removed.
     fn truncate_from(&mut self, index: LogIndex) -> Result<()>;
+
+    /// Returns the latest saved snapshot, if there is one.
+    fn snapshot(&self) -> Result<Option<Snapshot>>;
+
+    /// Saves a snapshot and drops the log entries it covers. If the log has
+    /// the snapshot's last entry with the same term, the entries after it
+    /// stay. Otherwise the log no longer agrees with the snapshot and is
+    /// cleared.
+    fn save_snapshot(&mut self, snapshot: Snapshot) -> Result<()>;
 }

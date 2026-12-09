@@ -1,4 +1,4 @@
-use super::{HardState, Result, Storage, StorageError};
+use super::{HardState, Result, Snapshot, Storage, StorageError};
 use crate::log::Entry;
 use crate::types::{LogIndex, Term};
 
@@ -13,6 +13,7 @@ pub struct MemStorage {
     offset: LogIndex,
     /// Term of the entry at `offset`.
     offset_term: Term,
+    snapshot: Option<Snapshot>,
 }
 
 impl MemStorage {
@@ -105,6 +106,32 @@ impl Storage for MemStorage {
         }
         let keep = self.position(index);
         self.log.truncate(keep);
+        Ok(())
+    }
+
+    fn snapshot(&self) -> Result<Option<Snapshot>> {
+        Ok(self.snapshot.clone())
+    }
+
+    fn save_snapshot(&mut self, snapshot: Snapshot) -> Result<()> {
+        let meta = snapshot.meta;
+        if meta.last_index <= self.offset {
+            return Err(StorageError::StaleSnapshot {
+                have: self.offset,
+                got: meta.last_index,
+            });
+        }
+        let matches = meta.last_index <= self.last_index()?
+            && self.term_at(meta.last_index)? == meta.last_term;
+        if matches {
+            let covered = self.position(meta.last_index) + 1;
+            self.log.drain(..covered);
+        } else {
+            self.log.clear();
+        }
+        self.offset = meta.last_index;
+        self.offset_term = meta.last_term;
+        self.snapshot = Some(snapshot);
         Ok(())
     }
 }

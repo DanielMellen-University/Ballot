@@ -18,6 +18,8 @@ pub enum StorageError {
         term: Term,
         previous: Term,
     },
+    /// A snapshot must cover more of the log than the one already saved.
+    StaleSnapshot { have: LogIndex, got: LogIndex },
 }
 
 impl fmt::Display for StorageError {
@@ -40,6 +42,12 @@ impl fmt::Display for StorageError {
                 write!(
                     f,
                     "entry {index} has term {term}, lower than the term {previous} before it"
+                )
+            }
+            StorageError::StaleSnapshot { have, got } => {
+                write!(
+                    f,
+                    "snapshot up to {got} is not newer than the saved one up to {have}"
                 )
             }
         }
