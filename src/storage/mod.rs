@@ -7,8 +7,10 @@
 //! tests. Bedrock will implement the same trait later.
 
 mod error;
+mod memory;
 
 pub use error::StorageError;
+pub use memory::MemStorage;
 
 use crate::types::{NodeId, Term};
 
