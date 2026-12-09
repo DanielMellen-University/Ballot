@@ -2,8 +2,8 @@
 
 Items are ranked from highest priority. Agents claim the lowest-numbered open item, one item per PR. Each PR is made of small working commits and is merged with a normal merge, never a squash.
 
-1. **Repo setup and design doc.** Cargo project, CI and this plain-English Raft design doc. Done when CI is green and the design doc explains terms, votes and the log. **Status: done.**
-2. **Storage trait and in-memory stand-in.** Trait for the log, saved term and vote, snapshots and KV data. Done when tests use only the trait, backed by memory. **Status: done.**
+1. **Repo setup and design doc (done).** Cargo project, CI and this plain-English Raft design doc. Done when CI is green and the design doc explains terms, votes and the log.
+2. **Storage trait and in-memory stand-in (done).** Trait for the log, saved term and vote, snapshots and KV data. Done when tests use only the trait, backed by memory.
 3. **Simulated network.** One process passes messages between nodes, with seeded drop, delay, reorder and partitions. Done when the same seed replays the same message order every run.
 4. **Roles and terms.** Follower, candidate and leader states; term numbers; stepping down on a higher term. Done when a node with an older term steps down when it sees a newer one.
 5. **Leader election.** Randomized election timeouts and RequestVote. Done when 3 and 5 node clusters elect exactly one leader, and split votes retry.
