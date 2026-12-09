@@ -54,4 +54,9 @@ pub trait Storage {
     /// after the current last entry and the rest must follow in order, with
     /// terms that never go down.
     fn append(&mut self, entries: &[Entry]) -> Result<()>;
+
+    /// Removes the entry at `index` and everything after it. A follower does
+    /// this when its log disagrees with the leader's. Entries inside the
+    /// snapshot can't be removed.
+    fn truncate_from(&mut self, index: LogIndex) -> Result<()>;
 }

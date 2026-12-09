@@ -94,4 +94,17 @@ impl Storage for MemStorage {
         self.log.extend_from_slice(entries);
         Ok(())
     }
+
+    fn truncate_from(&mut self, index: LogIndex) -> Result<()> {
+        if index <= self.offset {
+            return Err(StorageError::Compacted { index });
+        }
+        let end = self.last_index()?.next();
+        if index > end {
+            return Err(StorageError::Unavailable { index });
+        }
+        let keep = self.position(index);
+        self.log.truncate(keep);
+        Ok(())
+    }
 }

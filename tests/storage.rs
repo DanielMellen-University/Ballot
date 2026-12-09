@@ -134,6 +134,27 @@ fn append_with_a_lower_term_is_rejected<S: Storage>(mut store: S) {
     assert_eq!(store.last_index().unwrap(), idx(4));
 }
 
+fn truncate_drops_the_tail_and_allows_new_entries<S: Storage>(mut store: S) {
+    store.append(&run(1, 5, 1)).unwrap();
+    store.truncate_from(idx(3)).unwrap();
+    assert_eq!(store.last_index().unwrap(), idx(2));
+    assert_eq!(store.entries(idx(1), idx(3)).unwrap(), run(1, 2, 1));
+
+    store.append(&run(3, 4, 2)).unwrap();
+    assert_eq!(store.term_at(idx(3)).unwrap(), Term::new(2));
+    assert_eq!(store.last_index().unwrap(), idx(4));
+}
+
+fn truncate_at_the_end_changes_nothing<S: Storage>(mut store: S) {
+    store.append(&run(1, 2, 1)).unwrap();
+    store.truncate_from(idx(3)).unwrap();
+    assert_eq!(store.entries(idx(1), idx(3)).unwrap(), run(1, 2, 1));
+    assert_eq!(
+        store.truncate_from(idx(4)),
+        Err(StorageError::Unavailable { index: idx(4) })
+    );
+}
+
 macro_rules! storage_suite {
     ($backend:ident, $make:expr, [$($check:ident),* $(,)?]) => {
         mod $backend {
@@ -160,5 +181,7 @@ storage_suite!(
         reading_index_zero_is_an_error,
         term_at_reports_each_entry_term,
         append_with_a_lower_term_is_rejected,
+        truncate_drops_the_tail_and_allows_new_entries,
+        truncate_at_the_end_changes_nothing,
     ]
 );
