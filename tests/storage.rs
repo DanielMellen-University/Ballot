@@ -257,6 +257,30 @@ fn kv_put_get_and_delete<S: Storage>(mut store: S) {
     store.kv_delete(b"missing").unwrap();
 }
 
+fn kv_pairs_come_back_sorted<S: Storage>(mut store: S) {
+    store.kv_put(b"c", b"3").unwrap();
+    store.kv_put(b"a", b"1").unwrap();
+    store.kv_put(b"b", b"2").unwrap();
+    assert_eq!(
+        store.kv_pairs().unwrap(),
+        vec![
+            (b"a".to_vec(), b"1".to_vec()),
+            (b"b".to_vec(), b"2".to_vec()),
+            (b"c".to_vec(), b"3".to_vec()),
+        ]
+    );
+}
+
+fn kv_replace_drops_old_keys<S: Storage>(mut store: S) {
+    store.kv_put(b"old", b"x").unwrap();
+    store
+        .kv_replace(vec![(b"new".to_vec(), b"y".to_vec())])
+        .unwrap();
+    assert_eq!(store.kv_get(b"old").unwrap(), None);
+    assert_eq!(store.kv_get(b"new").unwrap(), Some(b"y".to_vec()));
+    assert_eq!(store.kv_pairs().unwrap().len(), 1);
+}
+
 macro_rules! storage_suite {
     ($backend:ident, $make:expr, [$($check:ident),* $(,)?]) => {
         mod $backend {
@@ -292,5 +316,7 @@ storage_suite!(
         snapshot_with_a_different_term_clears_the_log,
         older_snapshot_is_rejected,
         kv_put_get_and_delete,
+        kv_pairs_come_back_sorted,
+        kv_replace_drops_old_keys,
     ]
 );

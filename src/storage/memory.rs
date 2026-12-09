@@ -151,4 +151,17 @@ impl Storage for MemStorage {
         self.kv.remove(key);
         Ok(())
     }
+
+    fn kv_pairs(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        Ok(self
+            .kv
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect())
+    }
+
+    fn kv_replace(&mut self, pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Result<()> {
+        self.kv = pairs.into_iter().collect();
+        Ok(())
+    }
 }

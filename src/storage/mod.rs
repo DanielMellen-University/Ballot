@@ -95,4 +95,11 @@ pub trait Storage {
 
     /// Removes `key`. Removing a missing key is fine.
     fn kv_delete(&mut self, key: &[u8]) -> Result<()>;
+
+    /// Returns every key and value, sorted by key. Used to build snapshots.
+    fn kv_pairs(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>>;
+
+    /// Replaces all key-value data with `pairs`. Used when a node installs
+    /// a snapshot.
+    fn kv_replace(&mut self, pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Result<()>;
 }
