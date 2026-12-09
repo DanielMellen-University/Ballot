@@ -4,8 +4,31 @@
 //! all of them against one backend, so a new backend gets the same suite by
 //! adding one line.
 
-use ballot::storage::{HardState, Storage};
-use ballot::types::{NodeId, Term};
+use ballot::log::{Command, Entry};
+use ballot::storage::{HardState, Storage, StorageError};
+use ballot::types::{LogIndex, NodeId, Term};
+
+fn idx(n: u64) -> LogIndex {
+    LogIndex::new(n)
+}
+
+/// Makes an entry whose command is a put of its own index, so entries are
+/// easy to tell apart in assertions.
+fn entry(index: u64, term: u64) -> Entry {
+    Entry::new(
+        idx(index),
+        Term::new(term),
+        Command::Put {
+            key: format!("k{index}").into_bytes(),
+            value: format!("v{index}").into_bytes(),
+        },
+    )
+}
+
+/// Makes entries `from..=to`, all in `term`.
+fn run(from: u64, to: u64, term: u64) -> Vec<Entry> {
+    (from..=to).map(|i| entry(i, term)).collect()
+}
 
 fn fresh_store_has_term_zero_and_no_vote<S: Storage>(store: S) {
     assert_eq!(store.hard_state().unwrap(), HardState::default());
@@ -29,6 +52,60 @@ fn saved_hard_state_reads_back<S: Storage>(mut store: S) {
     assert_eq!(store.hard_state().unwrap(), cleared);
 }
 
+fn fresh_store_has_an_empty_log<S: Storage>(store: S) {
+    assert_eq!(store.first_index().unwrap(), idx(1));
+    assert_eq!(store.last_index().unwrap(), LogIndex::ZERO);
+    assert_eq!(store.entries(idx(1), idx(1)).unwrap(), Vec::new());
+}
+
+fn appended_entries_read_back_in_order<S: Storage>(mut store: S) {
+    store.append(&run(1, 3, 1)).unwrap();
+    store.append(&run(4, 5, 2)).unwrap();
+    assert_eq!(store.first_index().unwrap(), idx(1));
+    assert_eq!(store.last_index().unwrap(), idx(5));
+
+    let mut all = run(1, 3, 1);
+    all.extend(run(4, 5, 2));
+    assert_eq!(store.entries(idx(1), idx(6)).unwrap(), all);
+    assert_eq!(store.entries(idx(2), idx(4)).unwrap(), all[1..3].to_vec());
+}
+
+fn append_with_a_gap_is_rejected<S: Storage>(mut store: S) {
+    store.append(&run(1, 2, 1)).unwrap();
+    assert_eq!(
+        store.append(&[entry(4, 1)]),
+        Err(StorageError::NotContiguous {
+            expected: idx(3),
+            got: idx(4),
+        })
+    );
+    assert_eq!(
+        store.append(&[entry(3, 1), entry(5, 1)]),
+        Err(StorageError::NotContiguous {
+            expected: idx(4),
+            got: idx(5),
+        })
+    );
+    assert_eq!(store.last_index().unwrap(), idx(2));
+}
+
+fn reading_past_the_end_is_an_error<S: Storage>(mut store: S) {
+    store.append(&run(1, 2, 1)).unwrap();
+    assert_eq!(
+        store.entries(idx(1), idx(4)),
+        Err(StorageError::Unavailable { index: idx(3) })
+    );
+}
+
+fn reading_index_zero_is_an_error<S: Storage>(store: S) {
+    assert_eq!(
+        store.entries(LogIndex::ZERO, idx(1)),
+        Err(StorageError::Compacted {
+            index: LogIndex::ZERO
+        })
+    );
+}
+
 macro_rules! storage_suite {
     ($backend:ident, $make:expr, [$($check:ident),* $(,)?]) => {
         mod $backend {
@@ -48,5 +125,10 @@ storage_suite!(
     [
         fresh_store_has_term_zero_and_no_vote,
         saved_hard_state_reads_back,
+        fresh_store_has_an_empty_log,
+        appended_entries_read_back_in_order,
+        append_with_a_gap_is_rejected,
+        reading_past_the_end_is_an_error,
+        reading_index_zero_is_an_error,
     ]
 );
