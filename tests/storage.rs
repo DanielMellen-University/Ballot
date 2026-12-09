@@ -281,6 +281,19 @@ fn kv_replace_drops_old_keys<S: Storage>(mut store: S) {
     assert_eq!(store.kv_pairs().unwrap().len(), 1);
 }
 
+fn store_works_behind_a_trait_object<S: Storage + 'static>(store: S) {
+    let mut store: Box<dyn Storage> = Box::new(store);
+    store.append(&run(1, 2, 1)).unwrap();
+    store
+        .save_hard_state(HardState {
+            term: Term::new(1),
+            voted_for: Some(NodeId::new(1)),
+        })
+        .unwrap();
+    assert_eq!(store.last_index().unwrap(), idx(2));
+    assert_eq!(store.hard_state().unwrap().term, Term::new(1));
+}
+
 macro_rules! storage_suite {
     ($backend:ident, $make:expr, [$($check:ident),* $(,)?]) => {
         mod $backend {
@@ -318,5 +331,6 @@ storage_suite!(
         kv_put_get_and_delete,
         kv_pairs_come_back_sorted,
         kv_replace_drops_old_keys,
+        store_works_behind_a_trait_object,
     ]
 );
