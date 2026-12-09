@@ -71,6 +71,28 @@ impl fmt::Display for LogIndex {
     }
 }
 
+/// Identifies one node in the cluster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NodeId(u64);
+
+impl NodeId {
+    /// Makes a node id from a raw number.
+    pub const fn new(n: u64) -> Self {
+        NodeId(n)
+    }
+
+    /// Returns the raw number.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "n{}", self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,5 +109,11 @@ mod tests {
         assert_eq!(three.next(), LogIndex::new(4));
         assert_eq!(three.prev(), Some(LogIndex::new(2)));
         assert_eq!(LogIndex::ZERO.prev(), None);
+    }
+
+    #[test]
+    fn node_id_prints_with_prefix() {
+        assert_eq!(NodeId::new(2).to_string(), "n2");
+        assert_eq!(NodeId::new(2).get(), 2);
     }
 }
