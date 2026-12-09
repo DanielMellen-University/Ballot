@@ -30,19 +30,23 @@ fn saved_hard_state_reads_back<S: Storage>(mut store: S) {
 }
 
 macro_rules! storage_suite {
-    ($backend:ident, $make:expr) => {
+    ($backend:ident, $make:expr, [$($check:ident),* $(,)?]) => {
         mod $backend {
-            #[test]
-            fn fresh_store_has_term_zero_and_no_vote() {
-                super::fresh_store_has_term_zero_and_no_vote($make);
-            }
-
-            #[test]
-            fn saved_hard_state_reads_back() {
-                super::saved_hard_state_reads_back($make);
-            }
+            $(
+                #[test]
+                fn $check() {
+                    super::$check($make);
+                }
+            )*
         }
     };
 }
 
-storage_suite!(memory, ballot::storage::MemStorage::new());
+storage_suite!(
+    memory,
+    ballot::storage::MemStorage::new(),
+    [
+        fresh_store_has_term_zero_and_no_vote,
+        saved_hard_state_reads_back,
+    ]
+);
