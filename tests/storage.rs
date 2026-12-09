@@ -241,6 +241,22 @@ fn older_snapshot_is_rejected<S: Storage>(mut store: S) {
     assert_eq!(store.last_index().unwrap(), idx(5));
 }
 
+fn kv_put_get_and_delete<S: Storage>(mut store: S) {
+    assert_eq!(store.kv_get(b"a").unwrap(), None);
+    store.kv_put(b"a", b"1").unwrap();
+    store.kv_put(b"b", b"2").unwrap();
+    assert_eq!(store.kv_get(b"a").unwrap(), Some(b"1".to_vec()));
+
+    store.kv_put(b"a", b"3").unwrap();
+    assert_eq!(store.kv_get(b"a").unwrap(), Some(b"3".to_vec()));
+
+    store.kv_delete(b"a").unwrap();
+    assert_eq!(store.kv_get(b"a").unwrap(), None);
+    assert_eq!(store.kv_get(b"b").unwrap(), Some(b"2".to_vec()));
+
+    store.kv_delete(b"missing").unwrap();
+}
+
 macro_rules! storage_suite {
     ($backend:ident, $make:expr, [$($check:ident),* $(,)?]) => {
         mod $backend {
@@ -275,5 +291,6 @@ storage_suite!(
         snapshot_past_the_log_clears_it,
         snapshot_with_a_different_term_clears_the_log,
         older_snapshot_is_rejected,
+        kv_put_get_and_delete,
     ]
 );

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::{HardState, Result, Snapshot, Storage, StorageError};
 use crate::log::Entry;
 use crate::types::{LogIndex, Term};
@@ -14,6 +16,7 @@ pub struct MemStorage {
     /// Term of the entry at `offset`.
     offset_term: Term,
     snapshot: Option<Snapshot>,
+    kv: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 impl MemStorage {
@@ -132,6 +135,20 @@ impl Storage for MemStorage {
         self.offset = meta.last_index;
         self.offset_term = meta.last_term;
         self.snapshot = Some(snapshot);
+        Ok(())
+    }
+
+    fn kv_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self.kv.get(key).cloned())
+    }
+
+    fn kv_put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.kv.insert(key.to_vec(), value.to_vec());
+        Ok(())
+    }
+
+    fn kv_delete(&mut self, key: &[u8]) -> Result<()> {
+        self.kv.remove(key);
         Ok(())
     }
 }

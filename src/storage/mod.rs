@@ -86,4 +86,13 @@ pub trait Storage {
     /// stay. Otherwise the log no longer agrees with the snapshot and is
     /// cleared.
     fn save_snapshot(&mut self, snapshot: Snapshot) -> Result<()>;
+
+    /// Returns the value stored for `key`.
+    fn kv_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
+
+    /// Sets `key` to `value`.
+    fn kv_put(&mut self, key: &[u8], value: &[u8]) -> Result<()>;
+
+    /// Removes `key`. Removing a missing key is fine.
+    fn kv_delete(&mut self, key: &[u8]) -> Result<()>;
 }
