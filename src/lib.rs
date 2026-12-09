@@ -4,6 +4,7 @@
 //! `BACKLOG.md` for the plan.
 
 pub mod log;
+pub mod storage;
 pub mod types;
 
 /// Returns the crate version from `Cargo.toml`.

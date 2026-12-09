@@ -1,0 +1,27 @@
+use std::fmt;
+
+use crate::types::LogIndex;
+
+/// Why a storage call failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StorageError {
+    /// The entry was folded into a snapshot and is gone from the log.
+    Compacted { index: LogIndex },
+    /// The entry is past the end of the log.
+    Unavailable { index: LogIndex },
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StorageError::Compacted { index } => {
+                write!(f, "entry {index} is inside the snapshot")
+            }
+            StorageError::Unavailable { index } => {
+                write!(f, "entry {index} is past the end of the log")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StorageError {}
