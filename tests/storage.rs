@@ -119,6 +119,21 @@ fn term_at_reports_each_entry_term<S: Storage>(mut store: S) {
     );
 }
 
+fn append_with_a_lower_term_is_rejected<S: Storage>(mut store: S) {
+    store.append(&run(1, 2, 3)).unwrap();
+    assert_eq!(
+        store.append(&[entry(3, 2)]),
+        Err(StorageError::TermWentBack {
+            index: idx(3),
+            term: Term::new(2),
+            previous: Term::new(3),
+        })
+    );
+    assert_eq!(store.last_index().unwrap(), idx(2));
+    store.append(&[entry(3, 3), entry(4, 5)]).unwrap();
+    assert_eq!(store.last_index().unwrap(), idx(4));
+}
+
 macro_rules! storage_suite {
     ($backend:ident, $make:expr, [$($check:ident),* $(,)?]) => {
         mod $backend {
@@ -144,5 +159,6 @@ storage_suite!(
         reading_past_the_end_is_an_error,
         reading_index_zero_is_an_error,
         term_at_reports_each_entry_term,
+        append_with_a_lower_term_is_rejected,
     ]
 );

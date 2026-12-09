@@ -51,6 +51,7 @@ pub trait Storage {
     fn entries(&self, from: LogIndex, to: LogIndex) -> Result<Vec<Entry>>;
 
     /// Adds entries to the end of the log. The first one must sit right
-    /// after the current last entry and the rest must follow in order.
+    /// after the current last entry and the rest must follow in order, with
+    /// terms that never go down.
     fn append(&mut self, entries: &[Entry]) -> Result<()>;
 }

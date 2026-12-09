@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::types::LogIndex;
+use crate::types::{LogIndex, Term};
 
 /// Why a storage call failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,6 +11,13 @@ pub enum StorageError {
     Unavailable { index: LogIndex },
     /// Appended entries must follow the last entry with no gaps.
     NotContiguous { expected: LogIndex, got: LogIndex },
+    /// Terms in the log never go down, so an entry can't have a lower term
+    /// than the one before it.
+    TermWentBack {
+        index: LogIndex,
+        term: Term,
+        previous: Term,
+    },
 }
 
 impl fmt::Display for StorageError {
@@ -24,6 +31,16 @@ impl fmt::Display for StorageError {
             }
             StorageError::NotContiguous { expected, got } => {
                 write!(f, "expected entry {expected} next but got {got}")
+            }
+            StorageError::TermWentBack {
+                index,
+                term,
+                previous,
+            } => {
+                write!(
+                    f,
+                    "entry {index} has term {term}, lower than the term {previous} before it"
+                )
             }
         }
     }

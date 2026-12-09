@@ -73,6 +73,7 @@ impl Storage for MemStorage {
 
     fn append(&mut self, entries: &[Entry]) -> Result<()> {
         let mut expected = self.last_index()?.next();
+        let mut previous = self.term_at(self.last_index()?)?;
         for entry in entries {
             if entry.index != expected {
                 return Err(StorageError::NotContiguous {
@@ -80,7 +81,15 @@ impl Storage for MemStorage {
                     got: entry.index,
                 });
             }
+            if entry.term < previous {
+                return Err(StorageError::TermWentBack {
+                    index: entry.index,
+                    term: entry.term,
+                    previous,
+                });
+            }
             expected = expected.next();
+            previous = entry.term;
         }
         self.log.extend_from_slice(entries);
         Ok(())
