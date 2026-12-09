@@ -1,6 +1,6 @@
 use super::{HardState, Result, Storage, StorageError};
 use crate::log::Entry;
-use crate::types::LogIndex;
+use crate::types::{LogIndex, Term};
 
 /// Keeps everything in memory. Used by tests and the simulator until a disk
 /// backend is ready. Nothing survives the process.
@@ -11,6 +11,8 @@ pub struct MemStorage {
     log: Vec<Entry>,
     /// Index of the last entry folded away before `log[0]`.
     offset: LogIndex,
+    /// Term of the entry at `offset`.
+    offset_term: Term,
 }
 
 impl MemStorage {
@@ -40,6 +42,19 @@ impl Storage for MemStorage {
 
     fn last_index(&self) -> Result<LogIndex> {
         Ok(LogIndex::new(self.offset.get() + self.log.len() as u64))
+    }
+
+    fn term_at(&self, index: LogIndex) -> Result<Term> {
+        if index < self.offset {
+            return Err(StorageError::Compacted { index });
+        }
+        if index == self.offset {
+            return Ok(self.offset_term);
+        }
+        if index > self.last_index()? {
+            return Err(StorageError::Unavailable { index });
+        }
+        Ok(self.log[self.position(index)].term)
     }
 
     fn entries(&self, from: LogIndex, to: LogIndex) -> Result<Vec<Entry>> {

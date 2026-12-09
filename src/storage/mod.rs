@@ -42,6 +42,11 @@ pub trait Storage {
     /// Index of the last entry in the log, or zero when there are none.
     fn last_index(&self) -> Result<LogIndex>;
 
+    /// Returns the term of the entry at `index`. Index zero has term zero,
+    /// and the last index covered by the snapshot has the snapshot's term,
+    /// so callers can always check the entry just before the ones they send.
+    fn term_at(&self, index: LogIndex) -> Result<Term>;
+
     /// Returns the entries from `from` up to but not including `to`.
     fn entries(&self, from: LogIndex, to: LogIndex) -> Result<Vec<Entry>>;
 

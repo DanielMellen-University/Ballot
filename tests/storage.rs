@@ -106,6 +106,19 @@ fn reading_index_zero_is_an_error<S: Storage>(store: S) {
     );
 }
 
+fn term_at_reports_each_entry_term<S: Storage>(mut store: S) {
+    assert_eq!(store.term_at(LogIndex::ZERO).unwrap(), Term::ZERO);
+    store.append(&run(1, 2, 1)).unwrap();
+    store.append(&run(3, 3, 4)).unwrap();
+    assert_eq!(store.term_at(LogIndex::ZERO).unwrap(), Term::ZERO);
+    assert_eq!(store.term_at(idx(2)).unwrap(), Term::new(1));
+    assert_eq!(store.term_at(idx(3)).unwrap(), Term::new(4));
+    assert_eq!(
+        store.term_at(idx(4)),
+        Err(StorageError::Unavailable { index: idx(4) })
+    );
+}
+
 macro_rules! storage_suite {
     ($backend:ident, $make:expr, [$($check:ident),* $(,)?]) => {
         mod $backend {
@@ -130,5 +143,6 @@ storage_suite!(
         append_with_a_gap_is_rejected,
         reading_past_the_end_is_an_error,
         reading_index_zero_is_an_error,
+        term_at_reports_each_entry_term,
     ]
 );
