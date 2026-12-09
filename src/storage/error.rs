@@ -9,6 +9,8 @@ pub enum StorageError {
     Compacted { index: LogIndex },
     /// The entry is past the end of the log.
     Unavailable { index: LogIndex },
+    /// Appended entries must follow the last entry with no gaps.
+    NotContiguous { expected: LogIndex, got: LogIndex },
 }
 
 impl fmt::Display for StorageError {
@@ -19,6 +21,9 @@ impl fmt::Display for StorageError {
             }
             StorageError::Unavailable { index } => {
                 write!(f, "entry {index} is past the end of the log")
+            }
+            StorageError::NotContiguous { expected, got } => {
+                write!(f, "expected entry {expected} next but got {got}")
             }
         }
     }

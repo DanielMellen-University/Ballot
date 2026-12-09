@@ -12,7 +12,8 @@ mod memory;
 pub use error::StorageError;
 pub use memory::MemStorage;
 
-use crate::types::{NodeId, Term};
+use crate::log::Entry;
+use crate::types::{LogIndex, NodeId, Term};
 
 /// Result type for storage calls.
 pub type Result<T> = std::result::Result<T, StorageError>;
@@ -33,4 +34,18 @@ pub trait Storage {
 
     /// Saves the term and vote, replacing what was there.
     fn save_hard_state(&mut self, state: HardState) -> Result<()>;
+
+    /// Index of the first entry still in the log. When the log is empty this
+    /// is one past [`Storage::last_index`].
+    fn first_index(&self) -> Result<LogIndex>;
+
+    /// Index of the last entry in the log, or zero when there are none.
+    fn last_index(&self) -> Result<LogIndex>;
+
+    /// Returns the entries from `from` up to but not including `to`.
+    fn entries(&self, from: LogIndex, to: LogIndex) -> Result<Vec<Entry>>;
+
+    /// Adds entries to the end of the log. The first one must sit right
+    /// after the current last entry and the rest must follow in order.
+    fn append(&mut self, entries: &[Entry]) -> Result<()>;
 }

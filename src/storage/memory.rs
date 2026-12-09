@@ -1,16 +1,26 @@
-use super::{HardState, Result, Storage};
+use super::{HardState, Result, Storage, StorageError};
+use crate::log::Entry;
+use crate::types::LogIndex;
 
 /// Keeps everything in memory. Used by tests and the simulator until a disk
 /// backend is ready. Nothing survives the process.
 #[derive(Debug, Default)]
 pub struct MemStorage {
     hard_state: HardState,
+    /// Entries in order. `log[0]` is at index `offset + 1`.
+    log: Vec<Entry>,
+    /// Index of the last entry folded away before `log[0]`.
+    offset: LogIndex,
 }
 
 impl MemStorage {
     /// Makes an empty store.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn position(&self, index: LogIndex) -> usize {
+        (index.get() - self.offset.get() - 1) as usize
     }
 }
 
@@ -21,6 +31,43 @@ impl Storage for MemStorage {
 
     fn save_hard_state(&mut self, state: HardState) -> Result<()> {
         self.hard_state = state;
+        Ok(())
+    }
+
+    fn first_index(&self) -> Result<LogIndex> {
+        Ok(self.offset.next())
+    }
+
+    fn last_index(&self) -> Result<LogIndex> {
+        Ok(LogIndex::new(self.offset.get() + self.log.len() as u64))
+    }
+
+    fn entries(&self, from: LogIndex, to: LogIndex) -> Result<Vec<Entry>> {
+        if from <= self.offset {
+            return Err(StorageError::Compacted { index: from });
+        }
+        let end = self.last_index()?.next();
+        if to > end {
+            return Err(StorageError::Unavailable { index: end });
+        }
+        if from >= to {
+            return Ok(Vec::new());
+        }
+        Ok(self.log[self.position(from)..self.position(to)].to_vec())
+    }
+
+    fn append(&mut self, entries: &[Entry]) -> Result<()> {
+        let mut expected = self.last_index()?.next();
+        for entry in entries {
+            if entry.index != expected {
+                return Err(StorageError::NotContiguous {
+                    expected,
+                    got: entry.index,
+                });
+            }
+            expected = expected.next();
+        }
+        self.log.extend_from_slice(entries);
         Ok(())
     }
 }
