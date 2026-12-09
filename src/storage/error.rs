@@ -55,3 +55,22 @@ impl fmt::Display for StorageError {
 }
 
 impl std::error::Error for StorageError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_name_the_index() {
+        let err = StorageError::Compacted {
+            index: LogIndex::new(7),
+        };
+        assert_eq!(err.to_string(), "entry 7 is inside the snapshot");
+
+        let err = StorageError::NotContiguous {
+            expected: LogIndex::new(3),
+            got: LogIndex::new(5),
+        };
+        assert_eq!(err.to_string(), "expected entry 3 next but got 5");
+    }
+}
