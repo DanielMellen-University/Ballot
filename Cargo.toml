@@ -1,0 +1,8 @@
+[package]
+name = "ballot"
+version = "0.1.0"
+edition = "2024"
+description = "A distributed key-value store in Rust that uses the Raft consensus algorithm"
+license = "MIT"
+
+[dependencies]

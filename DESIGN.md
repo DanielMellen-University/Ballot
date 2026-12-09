@@ -1,0 +1,54 @@
+# Ballot design
+
+This doc explains what Ballot is, the decisions that are locked, and the ideas you need to understand to follow the code.
+
+## What it is
+
+Ballot runs several copies of a key-value store on different machines. The copies use the Raft algorithm to agree on every write, so the store keeps working when one machine dies or the network drops messages. Every write goes to a leader, the leader copies it to the other nodes, and the write counts as committed once a majority of nodes has stored it.
+
+It covers the full Raft scope: leader election, log replication, snapshots, adding and removing nodes while the cluster runs, and reads that are always up to date.
+
+## Locked decisions
+
+| Decision | Choice |
+| --- | --- |
+| Language | Rust |
+| Network | Deterministic simulated network for tests (seeded drop, delay, reorder) plus real TCP for demos |
+| Storage | Bedrock behind a storage trait; starts on an in-memory stand-in |
+| Scope | Leader election, log replication, snapshots, membership changes, linearizable reads |
+
+These decisions only change if Daniel changes them. The order of backlog items can change.
+
+## How it works
+
+1. **Roles and terms.** Each node is a follower, a candidate or a leader. Time is split into numbered terms. A node that sees a higher term than its own becomes a follower.
+2. **Leader election.** Followers expect to hear from a leader regularly. If a follower hears nothing before its election timeout runs out, it becomes a candidate, starts a new term and asks the others for votes with RequestVote. It becomes leader if it gets votes from a majority. Timeouts are randomized so nodes usually don't all start an election at once, which avoids split votes. Split votes are retried in a new term.
+3. **Log replication.** Clients send writes to the leader. The leader appends each write to its log and sends it to followers with AppendEntries. Once a majority has the entry, it is committed, and committed entries are applied in log order.
+4. **KV state machine.** Put, get and delete are applied from the committed log. If a client talks to a follower, the follower points it to the leader.
+5. **Persistence.** Each node saves its current term, who it voted for and its log before replying, so a restarted node keeps its vote and log.
+6. **Snapshots.** The log would grow forever, so a node periodically saves a snapshot of its state and trims the log before it. A follower that has fallen far behind gets the snapshot instead of old log entries.
+7. **Linearizable reads.** A plain read from a node that thinks it is leader can be stale if that node lost leadership without noticing. ReadIndex makes the leader confirm it is still leader before answering, so a read never returns a value older than a finished write.
+8. **Membership changes.** Nodes are added or removed one at a time while the cluster runs. Changing several at once can split the cluster into two groups that each think they have a majority, which can elect two leaders.
+9. **Networks.**
+   - Simulated network: one process passes messages between nodes and can drop, delay and reorder them or split the cluster into partitions, using a fixed random seed. The same seed replays the same message order every run, so a failure can be reproduced exactly.
+   - Real TCP: the same messages over TCP sockets, for running nodes on Ghost and battlestation.
+10. **Storage.** A storage trait covers the log, saved term and vote, snapshots and KV data. It starts with an in-memory stand-in, and Bedrock is plugged in later.
+
+## Dependencies
+
+- Starts on the in-memory stand-in, so it does not wait for Bedrock.
+- The Bedrock storage backend (backlog item 14) needs Bedrock's storage API (Bedrock backlog item 19).
+
+## Concepts to understand
+
+- How a leader gets elected, and why election timeouts are randomized.
+- Why a write counts as committed only after a majority stores it.
+- What a snapshot is and why the log gets trimmed.
+- Why adding or removing nodes can cause two leaders, and how one-at-a-time changes prevent it.
+- What linearizable means, and why a plain read from the leader can still be stale.
+
+## Main risks
+
+- Raft bugs are subtle and show up only under failures. The seeded simulator and safety checks are the main defense.
+- Membership changes are the hardest part of the full scope. Keep to one node at a time.
+- Two machines over real TCP adds firewall and address setup. Test TCP on one machine first.

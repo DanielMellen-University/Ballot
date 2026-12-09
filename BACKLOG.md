@@ -1,0 +1,20 @@
+# Ballot backlog
+
+Items are ranked from highest priority. Agents claim the lowest-numbered open item, one item per PR. Each PR is made of small working commits and is merged with a normal merge, never a squash.
+
+1. **Repo setup and design doc.** Cargo project, CI and this plain-English Raft design doc. Done when CI is green and the design doc explains terms, votes and the log.
+2. **Storage trait and in-memory stand-in.** Trait for the log, saved term and vote, snapshots and KV data. Done when tests use only the trait, backed by memory.
+3. **Simulated network.** One process passes messages between nodes, with seeded drop, delay, reorder and partitions. Done when the same seed replays the same message order every run.
+4. **Roles and terms.** Follower, candidate and leader states; term numbers; stepping down on a higher term. Done when a node with an older term steps down when it sees a newer one.
+5. **Leader election.** Randomized election timeouts and RequestVote. Done when 3 and 5 node clusters elect exactly one leader, and split votes retry.
+6. **Log replication.** AppendEntries, commit once a majority has the entry. Done when a client write is committed on a majority and applied in log order.
+7. **KV state machine and client API.** Put, get and delete applied from the committed log; followers point clients to the leader. Done when committed puts show up in get, and a follower returns the leader's address.
+8. **Persistence and restart.** Save term, vote and log before replying. Done when a restarted node keeps its vote and log.
+9. **Snapshots and log compaction.** Snapshot the state, trim the log, send snapshots to lagging followers. Done when a lagging follower installs a snapshot and catches up.
+10. **Linearizable reads.** ReadIndex so a read never returns a value older than a finished write. Done when reads during leader changes never return stale values in seeded tests.
+11. **Membership changes.** Add or remove one node at a time while the cluster runs. Done when nodes are added and removed with never two leaders in one term.
+12. **Real TCP transport.** Same messages over TCP sockets. Done when three processes on one machine elect a leader and replicate a write.
+13. **Two-machine demo.** Nodes on Ghost and battlestation. Done when a write on one machine is read on the other, and killing one node keeps a majority serving.
+14. **Bedrock storage backend.** Implements the storage trait with Bedrock. Done when election and replication tests pass on Bedrock storage.
+15. **Chaos tests and safety checks.** Many seeds with partitions and restarts, checking Raft's safety rules. Done when every recorded seed keeps at most one leader per term and identical committed logs.
+16. **CLI client and docs.** Command-line client, README, demo steps. Done when a new reader can run the simulation and the two-machine demo from the README.
