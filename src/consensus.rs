@@ -88,6 +88,17 @@ impl<S: Storage> Node<S> {
         Ok(term)
     }
 
+    /// Promote a candidate after the caller has verified a quorum for this term.
+    ///
+    /// An election result from an older term cannot change the role.
+    pub fn confirm_campaign(&mut self, term: Term) -> bool {
+        if self.role != Role::Candidate || self.term() != term {
+            return false;
+        }
+        self.role = Role::Leader;
+        true
+    }
+
     /// Observe a message term. Persist a newer term before becoming a follower.
     pub fn observe_term(&mut self, incoming: Term) -> Result<TermObservation, StorageError> {
         use std::cmp::Ordering;
@@ -124,6 +135,17 @@ mod tests {
 
     fn id(n: u64) -> NodeId {
         NodeId::new(n)
+    }
+
+    #[test]
+    fn only_a_candidate_in_the_matching_term_can_be_promoted() {
+        let mut node = Node::open(id(1), MemStorage::default()).unwrap();
+        assert!(!node.confirm_campaign(Term::ZERO));
+        let election = node.start_campaign().unwrap();
+        assert!(!node.confirm_campaign(Term::new(2)));
+        assert!(node.confirm_campaign(election));
+        assert_eq!(node.role(), Role::Leader);
+        assert!(!node.confirm_campaign(election));
     }
 
     #[test]
