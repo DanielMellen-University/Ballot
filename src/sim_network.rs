@@ -117,6 +117,19 @@ impl<T> SimNetwork<T> {
         }
     }
 
+    /// Set or heal both directions of all links crossing two node groups.
+    /// Overlapping groups do not block a node's link to itself.
+    pub fn set_partition(&mut self, left: &[NodeId], right: &[NodeId], blocked: bool) {
+        for &from in left {
+            for &to in right {
+                if from != to {
+                    self.set_link_blocked(from, to, blocked);
+                    self.set_link_blocked(to, from, blocked);
+                }
+            }
+        }
+    }
+
     /// Attempt to queue a message from one node to another.
     pub fn send(&mut self, from: NodeId, to: NodeId, payload: T) -> SendOutcome {
         if self.blocked.contains(&(from, to)) {
@@ -170,6 +183,19 @@ mod tests {
 
     fn node(id: u64) -> NodeId {
         NodeId::new(id)
+    }
+
+    #[test]
+    fn partition_blocks_cross_group_links_but_not_within_a_group() {
+        let mut net = SimNetwork::new(7);
+        net.set_partition(&[node(1), node(2)], &[node(3)], true);
+        assert_eq!(net.send(node(1), node(3), 1), SendOutcome::Dropped);
+        assert_eq!(net.send(node(3), node(2), 2), SendOutcome::Dropped);
+        assert_eq!(net.send(node(1), node(2), 3), SendOutcome::Queued);
+        assert_eq!(net.pop_ready().unwrap().payload, 3);
+        net.set_partition(&[node(1), node(2)], &[node(3)], false);
+        assert_eq!(net.send(node(1), node(3), 4), SendOutcome::Queued);
+        assert_eq!(net.pop_ready().unwrap().payload, 4);
     }
 
     #[test]
