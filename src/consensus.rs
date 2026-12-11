@@ -138,6 +138,16 @@ mod tests {
     }
 
     #[test]
+    fn stale_and_current_terms_do_not_revoke_a_leader_or_its_vote() {
+        let mut node = Node::open(id(1), MemStorage::default()).unwrap();
+        let campaign = node.start_campaign().unwrap();
+        assert!(node.confirm_campaign(campaign));
+        assert_eq!(node.observe_term(Term::ZERO), Ok(TermObservation::Stale));
+        assert_eq!(node.observe_term(campaign), Ok(TermObservation::Current));
+        assert_eq!((node.role(), node.voted_for()), (Role::Leader, Some(id(1))));
+    }
+
+    #[test]
     fn term_exhaustion_does_not_change_the_role_or_vote() {
         let mut store = MemStorage::default();
         let end = HardState {
