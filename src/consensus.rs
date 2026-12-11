@@ -19,6 +19,23 @@ pub enum TermObservation {
     Advanced,
 }
 
+#[derive(Debug)]
+pub enum CampaignError {
+    TermExhausted,
+    Storage(StorageError),
+}
+
+impl std::fmt::Display for CampaignError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TermExhausted => f.write_str("Raft term space exhausted"),
+            Self::Storage(err) => write!(f, "could not save campaign: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for CampaignError {}
+
 pub struct Node<S: Storage> {
     id: NodeId,
     store: S,
@@ -52,6 +69,23 @@ impl<S: Storage> Node<S> {
 
     pub fn voted_for(&self) -> Option<NodeId> {
         self.hard_state.voted_for
+    }
+
+    /// Start a campaign at a newer term and persist this node's self-vote.
+    pub fn start_campaign(&mut self) -> Result<Term, CampaignError> {
+        let next = self
+            .term()
+            .get()
+            .checked_add(1)
+            .ok_or(CampaignError::TermExhausted)?;
+        let term = Term::new(next);
+        self.persist(HardState {
+            term,
+            voted_for: Some(self.id),
+        })
+        .map_err(CampaignError::Storage)?;
+        self.role = Role::Candidate;
+        Ok(term)
     }
 
     /// Observe a message term. Persist a newer term before becoming a follower.
@@ -90,6 +124,16 @@ mod tests {
 
     fn id(n: u64) -> NodeId {
         NodeId::new(n)
+    }
+
+    #[test]
+    fn a_candidate_persists_a_self_vote_before_campaigning() {
+        let mut node = Node::open(id(1), MemStorage::default()).unwrap();
+        assert_eq!(node.start_campaign().unwrap(), Term::new(1));
+        assert_eq!(node.role(), Role::Candidate);
+        let node = Node::open(id(1), node.into_storage()).unwrap();
+        assert_eq!((node.term(), node.voted_for()), (Term::new(1), Some(id(1))));
+        assert_eq!(node.role(), Role::Follower);
     }
 
     #[test]
