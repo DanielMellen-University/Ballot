@@ -7,6 +7,7 @@
 //!
 //! See `DESIGN.md`, `ROADMAP.md` and `BACKLOG.md` for the plan.
 
+pub mod consensus;
 pub mod log;
 pub mod storage;
 pub mod types;
