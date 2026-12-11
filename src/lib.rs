@@ -8,6 +8,7 @@
 //! See `DESIGN.md`, `ROADMAP.md` and `BACKLOG.md` for the plan.
 
 pub mod log;
+pub mod sim_network;
 pub mod storage;
 pub mod types;
 
