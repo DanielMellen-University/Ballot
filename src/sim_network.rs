@@ -14,13 +14,15 @@ pub struct Message<T> {
 
 /// A single-process transport. It creates no threads or sockets.
 pub struct SimNetwork<T> {
+    tick: u64,
     next_sequence: u64,
-    pending: BTreeMap<u64, Message<T>>,
+    pending: BTreeMap<(u64, u64), Message<T>>,
 }
 
 impl<T> Default for SimNetwork<T> {
     fn default() -> Self {
         Self {
+            tick: 0,
             next_sequence: 0,
             pending: BTreeMap::new(),
         }
@@ -28,15 +30,34 @@ impl<T> Default for SimNetwork<T> {
 }
 
 impl<T> SimNetwork<T> {
+    /// Current simulated time, in caller-defined ticks.
+    pub fn now(&self) -> u64 {
+        self.tick
+    }
+
+    /// Advance without reading a host clock. Returns false on overflow.
+    pub fn advance(&mut self, ticks: u64) -> bool {
+        let Some(next) = self.tick.checked_add(ticks) else {
+            return false;
+        };
+        self.tick = next;
+        true
+    }
+
     /// Queue a message from one node to another.
     pub fn send(&mut self, from: NodeId, to: NodeId, payload: T) {
         let sequence = self.next_sequence;
         self.next_sequence = sequence.checked_add(1).expect("message sequence exhausted");
-        self.pending.insert(sequence, Message { from, to, payload });
+        self.pending
+            .insert((self.tick, sequence), Message { from, to, payload });
     }
 
     /// Take the next available message.
     pub fn pop_ready(&mut self) -> Option<Message<T>> {
+        let (&(scheduled, _), _) = self.pending.first_key_value()?;
+        if scheduled > self.tick {
+            return None;
+        }
         self.pending.pop_first().map(|(_, message)| message)
     }
 }
@@ -47,6 +68,16 @@ mod tests {
 
     fn node(id: u64) -> NodeId {
         NodeId::new(id)
+    }
+
+    #[test]
+    fn clock_progress_is_explicit_and_overflow_leaves_time_unchanged() {
+        let mut net = SimNetwork::<u8>::default();
+        assert_eq!(net.now(), 0);
+        assert!(net.advance(5));
+        assert_eq!(net.now(), 5);
+        assert!(!net.advance(u64::MAX));
+        assert_eq!(net.now(), 5);
     }
 
     #[test]
