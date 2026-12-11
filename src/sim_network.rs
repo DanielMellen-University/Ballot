@@ -1,6 +1,6 @@
 //! A caller-driven, in-process message transport for deterministic tests.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::types::NodeId;
 
@@ -29,6 +29,7 @@ pub struct SimNetwork<T> {
     jitter_ticks: u32,
     reorder_same_tick: bool,
     next_sequence: u64,
+    blocked: BTreeSet<(NodeId, NodeId)>,
     pending: BTreeMap<(u64, u64, u64), Message<T>>,
 }
 
@@ -49,6 +50,7 @@ impl<T> SimNetwork<T> {
             jitter_ticks: 0,
             reorder_same_tick: false,
             next_sequence: 0,
+            blocked: BTreeSet::new(),
             pending: BTreeMap::new(),
         }
     }
@@ -106,8 +108,20 @@ impl<T> SimNetwork<T> {
         self.reorder_same_tick = enabled;
     }
 
+    /// Block or heal one directed link.
+    pub fn set_link_blocked(&mut self, from: NodeId, to: NodeId, blocked: bool) {
+        if blocked {
+            self.blocked.insert((from, to));
+        } else {
+            self.blocked.remove(&(from, to));
+        }
+    }
+
     /// Attempt to queue a message from one node to another.
     pub fn send(&mut self, from: NodeId, to: NodeId, payload: T) -> SendOutcome {
+        if self.blocked.contains(&(from, to)) {
+            return SendOutcome::Dropped;
+        }
         if self.drop_per_thousand != 0 && self.random() % 1000 < u64::from(self.drop_per_thousand) {
             return SendOutcome::Dropped;
         }
@@ -137,11 +151,16 @@ impl<T> SimNetwork<T> {
 
     /// Take the next available message.
     pub fn pop_ready(&mut self) -> Option<Message<T>> {
-        let (&(scheduled, _, _), _) = self.pending.first_key_value()?;
-        if scheduled > self.tick {
-            return None;
+        loop {
+            let (&(scheduled, _, _), _) = self.pending.first_key_value()?;
+            if scheduled > self.tick {
+                return None;
+            }
+            let (_, message) = self.pending.pop_first()?;
+            if !self.blocked.contains(&(message.from, message.to)) {
+                return Some(message);
+            }
         }
-        self.pending.pop_first().map(|(_, message)| message)
     }
 }
 
@@ -151,6 +170,23 @@ mod tests {
 
     fn node(id: u64) -> NodeId {
         NodeId::new(id)
+    }
+
+    #[test]
+    fn a_blocked_link_drops_new_and_due_messages_but_not_the_reverse() {
+        let mut net = SimNetwork::new(7);
+        net.set_delay(2);
+        assert_eq!(net.send(node(1), node(2), 1), SendOutcome::Queued);
+        net.set_link_blocked(node(1), node(2), true);
+        assert_eq!(net.send(node(1), node(2), 2), SendOutcome::Dropped);
+        assert_eq!(net.send(node(2), node(1), 3), SendOutcome::Queued);
+        assert!(net.advance(2));
+        assert_eq!(net.pop_ready().unwrap().payload, 3);
+        assert!(net.pop_ready().is_none());
+        net.set_link_blocked(node(1), node(2), false);
+        net.set_delay(0);
+        assert_eq!(net.send(node(1), node(2), 4), SendOutcome::Queued);
+        assert_eq!(net.pop_ready().unwrap().payload, 4);
     }
 
     #[test]
