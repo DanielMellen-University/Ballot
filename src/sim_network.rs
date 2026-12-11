@@ -26,6 +26,7 @@ pub struct SimNetwork<T> {
     rng: u64,
     drop_per_thousand: u16,
     delay_ticks: u32,
+    jitter_ticks: u32,
     next_sequence: u64,
     pending: BTreeMap<(u64, u64), Message<T>>,
 }
@@ -44,6 +45,7 @@ impl<T> SimNetwork<T> {
             rng: seed,
             drop_per_thousand: 0,
             delay_ticks: 0,
+            jitter_ticks: 0,
             next_sequence: 0,
             pending: BTreeMap::new(),
         }
@@ -84,6 +86,17 @@ impl<T> SimNetwork<T> {
     /// Set the fixed delay applied to newly sent messages.
     pub fn set_delay(&mut self, ticks: u32) {
         self.delay_ticks = ticks;
+        self.jitter_ticks = 0;
+    }
+
+    /// Set an inclusive delay range for future messages. Rejects reversed bounds.
+    pub fn set_delay_range(&mut self, minimum: u32, maximum: u32) -> bool {
+        let Some(jitter) = maximum.checked_sub(minimum) else {
+            return false;
+        };
+        self.delay_ticks = minimum;
+        self.jitter_ticks = jitter;
+        true
     }
 
     /// Attempt to queue a message from one node to another.
@@ -91,7 +104,13 @@ impl<T> SimNetwork<T> {
         if self.drop_per_thousand != 0 && self.random() % 1000 < u64::from(self.drop_per_thousand) {
             return SendOutcome::Dropped;
         }
-        let Some(at) = self.tick.checked_add(u64::from(self.delay_ticks)) else {
+        let jitter = if self.jitter_ticks == 0 {
+            0
+        } else {
+            self.random() % (u64::from(self.jitter_ticks) + 1)
+        };
+        let delay = u64::from(self.delay_ticks) + jitter;
+        let Some(at) = self.tick.checked_add(delay) else {
             return SendOutcome::CapacityExceeded;
         };
         let sequence = self.next_sequence;
@@ -120,6 +139,19 @@ mod tests {
 
     fn node(id: u64) -> NodeId {
         NodeId::new(id)
+    }
+
+    #[test]
+    fn random_delays_stay_inside_the_configured_bounds() {
+        let mut net = SimNetwork::new(9);
+        assert!(net.set_delay_range(2, 5));
+        assert!(!net.set_delay_range(5, 2));
+        for value in 0..24 {
+            assert_eq!(net.send(node(1), node(2), value), SendOutcome::Queued);
+        }
+        assert!(net.pending.keys().all(|&(tick, _)| (2..=5).contains(&tick)));
+        assert!(net.pending.keys().any(|&(tick, _)| tick == 2));
+        assert!(net.pending.keys().any(|&(tick, _)| tick == 5));
     }
 
     #[test]
