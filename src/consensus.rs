@@ -138,6 +138,38 @@ mod tests {
     }
 
     #[test]
+    fn higher_terms_demote_candidates_and_leaders_and_clear_votes() {
+        for leader in [false, true] {
+            let mut node = Node::open(id(1), MemStorage::default()).unwrap();
+            let election = node.start_campaign().unwrap();
+            if leader {
+                assert!(node.confirm_campaign(election));
+            }
+            assert_eq!(
+                node.observe_term(Term::new(7)),
+                Ok(TermObservation::Advanced)
+            );
+            assert_eq!((node.role(), node.voted_for()), (Role::Follower, None));
+            assert!(!node.confirm_campaign(election));
+            let mut store = node.into_storage();
+            assert_eq!(
+                store.hard_state().unwrap(),
+                HardState {
+                    term: Term::new(7),
+                    voted_for: None
+                }
+            );
+            store
+                .save_hard_state(HardState {
+                    term: Term::new(8),
+                    voted_for: None,
+                })
+                .unwrap();
+            assert_eq!(Node::open(id(1), store).unwrap().term(), Term::new(8));
+        }
+    }
+
+    #[test]
     fn only_a_candidate_in_the_matching_term_can_be_promoted() {
         let mut node = Node::open(id(1), MemStorage::default()).unwrap();
         assert!(!node.confirm_campaign(Term::ZERO));
