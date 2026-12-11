@@ -15,6 +15,7 @@ pub struct Message<T> {
 /// A single-process transport. It creates no threads or sockets.
 pub struct SimNetwork<T> {
     tick: u64,
+    delay_ticks: u32,
     next_sequence: u64,
     pending: BTreeMap<(u64, u64), Message<T>>,
 }
@@ -23,6 +24,7 @@ impl<T> Default for SimNetwork<T> {
     fn default() -> Self {
         Self {
             tick: 0,
+            delay_ticks: 0,
             next_sequence: 0,
             pending: BTreeMap::new(),
         }
@@ -44,12 +46,24 @@ impl<T> SimNetwork<T> {
         true
     }
 
+    /// Set the fixed delay applied to newly sent messages.
+    pub fn set_delay(&mut self, ticks: u32) {
+        self.delay_ticks = ticks;
+    }
+
     /// Queue a message from one node to another.
-    pub fn send(&mut self, from: NodeId, to: NodeId, payload: T) {
+    pub fn send(&mut self, from: NodeId, to: NodeId, payload: T) -> bool {
+        let Some(at) = self.tick.checked_add(u64::from(self.delay_ticks)) else {
+            return false;
+        };
         let sequence = self.next_sequence;
-        self.next_sequence = sequence.checked_add(1).expect("message sequence exhausted");
+        let Some(next) = sequence.checked_add(1) else {
+            return false;
+        };
+        self.next_sequence = next;
         self.pending
-            .insert((self.tick, sequence), Message { from, to, payload });
+            .insert((at, sequence), Message { from, to, payload });
+        true
     }
 
     /// Take the next available message.
@@ -68,6 +82,17 @@ mod tests {
 
     fn node(id: u64) -> NodeId {
         NodeId::new(id)
+    }
+
+    #[test]
+    fn delivery_waits_for_its_scheduled_tick() {
+        let mut net = SimNetwork::default();
+        net.set_delay(3);
+        assert!(net.send(node(1), node(2), 8));
+        assert!(net.advance(2));
+        assert!(net.pop_ready().is_none());
+        assert!(net.advance(1));
+        assert_eq!(net.pop_ready().unwrap().payload, 8);
     }
 
     #[test]
