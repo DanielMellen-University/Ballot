@@ -138,6 +138,23 @@ mod tests {
     }
 
     #[test]
+    fn term_exhaustion_does_not_change_the_role_or_vote() {
+        let mut store = MemStorage::default();
+        let end = HardState {
+            term: Term::new(u64::MAX),
+            voted_for: Some(id(9)),
+        };
+        store.save_hard_state(end).unwrap();
+        let mut node = Node::open(id(1), store).unwrap();
+        assert!(matches!(
+            node.start_campaign(),
+            Err(CampaignError::TermExhausted)
+        ));
+        assert_eq!(node.role(), Role::Follower);
+        assert_eq!(node.into_storage().hard_state().unwrap(), end);
+    }
+
+    #[test]
     fn higher_terms_demote_candidates_and_leaders_and_clear_votes() {
         for leader in [false, true] {
             let mut node = Node::open(id(1), MemStorage::default()).unwrap();
