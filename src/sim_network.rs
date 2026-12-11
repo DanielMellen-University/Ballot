@@ -12,9 +12,19 @@ pub struct Message<T> {
     pub payload: T,
 }
 
+/// Whether a send was queued, deliberately lost, or unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendOutcome {
+    Queued,
+    Dropped,
+    CapacityExceeded,
+}
+
 /// A single-process transport. It creates no threads or sockets.
 pub struct SimNetwork<T> {
     tick: u64,
+    rng: u64,
+    drop_per_thousand: u16,
     delay_ticks: u32,
     next_sequence: u64,
     pending: BTreeMap<(u64, u64), Message<T>>,
@@ -22,16 +32,41 @@ pub struct SimNetwork<T> {
 
 impl<T> Default for SimNetwork<T> {
     fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl<T> SimNetwork<T> {
+    /// Create a network whose random choices depend only on this seed and input history.
+    pub fn new(seed: u64) -> Self {
         Self {
             tick: 0,
+            rng: seed,
+            drop_per_thousand: 0,
             delay_ticks: 0,
             next_sequence: 0,
             pending: BTreeMap::new(),
         }
     }
-}
 
-impl<T> SimNetwork<T> {
+    fn random(&mut self) -> u64 {
+        // SplitMix64: fixed wrapping arithmetic, including seed zero.
+        self.rng = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// Set the loss rate from 0 to 1000 (inclusive). Rejects other values.
+    pub fn set_drop_per_thousand(&mut self, rate: u16) -> bool {
+        if rate > 1000 {
+            return false;
+        }
+        self.drop_per_thousand = rate;
+        true
+    }
+
     /// Current simulated time, in caller-defined ticks.
     pub fn now(&self) -> u64 {
         self.tick
@@ -51,19 +86,22 @@ impl<T> SimNetwork<T> {
         self.delay_ticks = ticks;
     }
 
-    /// Queue a message from one node to another.
-    pub fn send(&mut self, from: NodeId, to: NodeId, payload: T) -> bool {
+    /// Attempt to queue a message from one node to another.
+    pub fn send(&mut self, from: NodeId, to: NodeId, payload: T) -> SendOutcome {
+        if self.drop_per_thousand != 0 && self.random() % 1000 < u64::from(self.drop_per_thousand) {
+            return SendOutcome::Dropped;
+        }
         let Some(at) = self.tick.checked_add(u64::from(self.delay_ticks)) else {
-            return false;
+            return SendOutcome::CapacityExceeded;
         };
         let sequence = self.next_sequence;
         let Some(next) = sequence.checked_add(1) else {
-            return false;
+            return SendOutcome::CapacityExceeded;
         };
         self.next_sequence = next;
         self.pending
             .insert((at, sequence), Message { from, to, payload });
-        true
+        SendOutcome::Queued
     }
 
     /// Take the next available message.
@@ -85,10 +123,22 @@ mod tests {
     }
 
     #[test]
+    fn loss_settings_cover_both_extremes_and_reject_invalid_rates() {
+        let mut net = SimNetwork::new(7);
+        assert!(net.set_drop_per_thousand(1000));
+        assert!(!net.set_drop_per_thousand(1001));
+        assert_eq!(net.send(node(1), node(2), 1), SendOutcome::Dropped);
+        assert!(net.pop_ready().is_none());
+        assert!(net.set_drop_per_thousand(0));
+        assert_eq!(net.send(node(1), node(2), 2), SendOutcome::Queued);
+        assert_eq!(net.pop_ready().unwrap().payload, 2);
+    }
+
+    #[test]
     fn delivery_waits_for_its_scheduled_tick() {
         let mut net = SimNetwork::default();
         net.set_delay(3);
-        assert!(net.send(node(1), node(2), 8));
+        assert_eq!(net.send(node(1), node(2), 8), SendOutcome::Queued);
         assert!(net.advance(2));
         assert!(net.pop_ready().is_none());
         assert!(net.advance(1));
