@@ -6,6 +6,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Volatile role; it is reset to follower on every restart.
 pub enum Role {
     Follower,
     Candidate,
@@ -13,6 +14,7 @@ pub enum Role {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Ordering of an incoming term relative to the saved local term.
 pub enum TermObservation {
     Stale,
     Current,
@@ -34,8 +36,16 @@ impl std::fmt::Display for CampaignError {
     }
 }
 
-impl std::error::Error for CampaignError {}
+impl std::error::Error for CampaignError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::TermExhausted => None,
+            Self::Storage(error) => Some(error),
+        }
+    }
+}
 
+/// A Raft node's role and persisted term/vote, without election or RPC policy.
 pub struct Node<S: Storage> {
     id: NodeId,
     store: S,
