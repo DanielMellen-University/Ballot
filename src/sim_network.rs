@@ -27,8 +27,9 @@ pub struct SimNetwork<T> {
     drop_per_thousand: u16,
     delay_ticks: u32,
     jitter_ticks: u32,
+    reorder_same_tick: bool,
     next_sequence: u64,
-    pending: BTreeMap<(u64, u64), Message<T>>,
+    pending: BTreeMap<(u64, u64, u64), Message<T>>,
 }
 
 impl<T> Default for SimNetwork<T> {
@@ -46,6 +47,7 @@ impl<T> SimNetwork<T> {
             drop_per_thousand: 0,
             delay_ticks: 0,
             jitter_ticks: 0,
+            reorder_same_tick: false,
             next_sequence: 0,
             pending: BTreeMap::new(),
         }
@@ -99,6 +101,11 @@ impl<T> SimNetwork<T> {
         true
     }
 
+    /// Shuffle messages sharing a delivery tick. The default preserves send order.
+    pub fn set_reorder_same_tick(&mut self, enabled: bool) {
+        self.reorder_same_tick = enabled;
+    }
+
     /// Attempt to queue a message from one node to another.
     pub fn send(&mut self, from: NodeId, to: NodeId, payload: T) -> SendOutcome {
         if self.drop_per_thousand != 0 && self.random() % 1000 < u64::from(self.drop_per_thousand) {
@@ -118,14 +125,19 @@ impl<T> SimNetwork<T> {
             return SendOutcome::CapacityExceeded;
         };
         self.next_sequence = next;
+        let priority = if self.reorder_same_tick {
+            self.random()
+        } else {
+            0
+        };
         self.pending
-            .insert((at, sequence), Message { from, to, payload });
+            .insert((at, priority, sequence), Message { from, to, payload });
         SendOutcome::Queued
     }
 
     /// Take the next available message.
     pub fn pop_ready(&mut self) -> Option<Message<T>> {
-        let (&(scheduled, _), _) = self.pending.first_key_value()?;
+        let (&(scheduled, _, _), _) = self.pending.first_key_value()?;
         if scheduled > self.tick {
             return None;
         }
@@ -142,6 +154,21 @@ mod tests {
     }
 
     #[test]
+    fn same_tick_reordering_preserves_all_messages_but_not_fifo() {
+        let mut net = SimNetwork::new(7);
+        net.set_reorder_same_tick(true);
+        for value in 0..20 {
+            assert_eq!(net.send(node(1), node(2), value), SendOutcome::Queued);
+        }
+        let mut delivered = std::iter::from_fn(|| net.pop_ready())
+            .map(|message| message.payload)
+            .collect::<Vec<_>>();
+        assert_ne!(delivered, (0..20).collect::<Vec<_>>());
+        delivered.sort_unstable();
+        assert_eq!(delivered, (0..20).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn random_delays_stay_inside_the_configured_bounds() {
         let mut net = SimNetwork::new(9);
         assert!(net.set_delay_range(2, 5));
@@ -149,9 +176,13 @@ mod tests {
         for value in 0..24 {
             assert_eq!(net.send(node(1), node(2), value), SendOutcome::Queued);
         }
-        assert!(net.pending.keys().all(|&(tick, _)| (2..=5).contains(&tick)));
-        assert!(net.pending.keys().any(|&(tick, _)| tick == 2));
-        assert!(net.pending.keys().any(|&(tick, _)| tick == 5));
+        assert!(
+            net.pending
+                .keys()
+                .all(|&(tick, _, _)| (2..=5).contains(&tick))
+        );
+        assert!(net.pending.keys().any(|&(tick, _, _)| tick == 2));
+        assert!(net.pending.keys().any(|&(tick, _, _)| tick == 5));
     }
 
     #[test]
