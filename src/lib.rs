@@ -9,6 +9,7 @@
 
 pub mod consensus;
 pub mod log;
+pub mod sim_network;
 pub mod storage;
 pub mod types;
 
