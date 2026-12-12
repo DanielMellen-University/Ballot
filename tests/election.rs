@@ -56,3 +56,29 @@ fn single_node_cluster_elects_itself() {
     let (leader, _) = elect(&mut cluster, 100);
     assert_eq!(leader, NodeId::new(1));
 }
+
+#[test]
+fn split_votes_resolve_with_randomized_timeouts() {
+    for seed in 0u64..100 {
+        let mut cluster = Cluster::new(3, seed);
+        // Force every node to campaign on the same tick: a split vote.
+        for id in 1..=3 {
+            cluster.elector_mut(NodeId::new(id)).unwrap().set_timeout(5);
+        }
+        for _ in 0..5 {
+            cluster.tick();
+        }
+        assert!(cluster.leaders().is_empty(), "seed {seed}: split vote");
+        assert!(
+            cluster
+                .electors()
+                .iter()
+                .all(|e| e.role() == Role::Candidate && e.term() == Term::new(1)),
+            "seed {seed}: all campaigned in term 1"
+        );
+        // Re-rolled timeouts desynchronize the next campaigns.
+        let (_, term) = elect(&mut cluster, 1000);
+        assert!(term > Term::new(1), "seed {seed}: retry in a later term");
+        assert_eq!(cluster.leaders().len(), 1, "seed {seed}");
+    }
+}
