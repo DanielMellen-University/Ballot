@@ -135,3 +135,30 @@ fn a_voter_rejects_a_candidate_with_a_stale_log() {
     assert!(!ask(&mut voter, 2, 3, 9, 1), "longer log, older last term");
     assert!(ask(&mut voter, 2, 3, 2, 2), "log at least as up to date");
 }
+
+#[test]
+fn minority_partition_cannot_elect_and_healing_restores_one_leader() {
+    let mut cluster = Cluster::new(5, 42);
+    let minority = [NodeId::new(1), NodeId::new(2)];
+    let majority = [NodeId::new(3), NodeId::new(4), NodeId::new(5)];
+    cluster.net_mut().set_partition(&minority, &majority, true);
+    let (leader, _) = elect(&mut cluster, 500);
+    assert!(majority.contains(&leader), "leader from majority side");
+    for _ in 0..200 {
+        cluster.tick();
+        assert_eq!(cluster.leaders().len(), 1, "minority never elects");
+        assert!(majority.contains(&cluster.leaders()[0].0));
+    }
+    cluster.net_mut().set_partition(&minority, &majority, false);
+    // Minority campaigns raised its term while cut off, so after healing
+    // the old leader steps down and exactly one leader remains.
+    for _ in 0..1000 {
+        cluster.tick();
+        let leaders = cluster.leaders();
+        assert!(leaders.len() <= 1, "never two leaders: {leaders:?}");
+        if leaders.len() == 1 && cluster.electors().iter().all(|e| e.term() == leaders[0].1) {
+            return;
+        }
+    }
+    panic!("cluster did not settle on one leader after healing");
+}
