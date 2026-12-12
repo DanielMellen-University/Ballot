@@ -2,7 +2,7 @@
 
 use crate::{
     storage::{HardState, Storage, StorageError},
-    types::{NodeId, Term},
+    types::{LogIndex, NodeId, Term},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +123,22 @@ impl<S: Storage> Node<S> {
                 self.role = Role::Follower;
                 TermObservation::Advanced
             }
+        })
+    }
+
+    /// Index and term of the last log entry, for RequestVote freshness.
+    pub fn last_log(&self) -> Result<(LogIndex, Term), StorageError> {
+        let index = self.store.last_index()?;
+        Ok((index, self.store.term_at(index)?))
+    }
+
+    /// Persist a vote for `candidate` in the current term. The caller
+    /// checks term and log freshness first; this only records the vote
+    /// before any reply is sent, as Raft requires.
+    pub fn grant_vote(&mut self, candidate: NodeId) -> Result<(), StorageError> {
+        self.persist(HardState {
+            term: self.term(),
+            voted_for: Some(candidate),
         })
     }
 
