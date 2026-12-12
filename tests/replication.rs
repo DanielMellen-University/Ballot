@@ -230,3 +230,135 @@ fn a_single_node_cluster_commits_alone() {
     assert_eq!(cluster.node(id(1)).unwrap().commit_index(), index);
     assert_eq!(commands(cluster.node(id(1)).unwrap().applied()), [put(7)]);
 }
+
+/// Every node except `leader`.
+fn others(cluster: &RaftCluster, leader: NodeId) -> Vec<NodeId> {
+    cluster
+        .nodes()
+        .iter()
+        .map(|n| n.id())
+        .filter(|&n| n != leader)
+        .collect()
+}
+
+#[test]
+fn a_cut_off_leader_loses_its_uncommitted_entries_when_it_rejoins() {
+    for seed in 0..20 {
+        let mut cluster = RaftCluster::new(5, seed);
+        let mut checker = Checker::default();
+        let old = settle(&mut cluster, &mut checker, 500);
+        cluster.propose(put(1)).unwrap();
+        settle(&mut cluster, &mut checker, 200);
+
+        let rest = others(&cluster, old);
+        cluster.net_mut().set_partition(&[old], &rest, true);
+        for n in 100..103 {
+            cluster.propose_to(old, put(n)).unwrap();
+        }
+        tick(&mut cluster, &mut checker, 5);
+        assert_eq!(
+            commands(&cluster.node(old).unwrap().log().unwrap()).len(),
+            4,
+            "seed {seed}: stale entries sit in the old leader's log"
+        );
+        let new = (0..500)
+            .find_map(|_| {
+                tick(&mut cluster, &mut checker, 1);
+                cluster.leader().filter(|&l| l != old)
+            })
+            .expect("majority elects a new leader");
+        cluster.propose_to(new, put(2)).unwrap();
+        tick(&mut cluster, &mut checker, 20);
+
+        cluster.net_mut().set_partition(&[old], &rest, false);
+        settle(&mut cluster, &mut checker, 500);
+        for node in cluster.nodes() {
+            assert_eq!(
+                commands(&node.log().unwrap()),
+                [put(1), put(2)],
+                "seed {seed}"
+            );
+            assert_eq!(commands(node.applied()), [put(1), put(2)], "seed {seed}");
+        }
+    }
+}
+
+#[test]
+fn an_old_term_entry_on_a_majority_commits_only_through_the_new_leaders_noop() {
+    for seed in 0..20 {
+        let mut cluster = RaftCluster::new(5, seed);
+        let mut checker = Checker::default();
+        let old = settle(&mut cluster, &mut checker, 500);
+        let old_term = cluster.node(old).unwrap().term();
+        let rest = others(&cluster, old);
+        let (holders, missing) = rest.split_at(2);
+        // Two followers get the entry but their replies never arrive, so
+        // the old leader stores it on a majority without knowing.
+        cluster.net_mut().set_partition(&[old], missing, true);
+        for &f in holders {
+            cluster.net_mut().set_link_blocked(f, old, true);
+        }
+        let index = cluster.propose(put(1)).unwrap();
+        tick(&mut cluster, &mut checker, 2);
+        assert_eq!(
+            cluster.node(old).unwrap().commit_index(),
+            index.prev().unwrap()
+        );
+        for &f in holders {
+            assert_eq!(
+                cluster.node(f).unwrap().log().unwrap().len() as u64,
+                index.get()
+            );
+        }
+
+        cluster.crash(old);
+        cluster.net_mut().set_partition(&[old], missing, false);
+        for &f in holders {
+            cluster.net_mut().set_link_blocked(f, old, false);
+        }
+        let new = settle(&mut cluster, &mut checker, 1000);
+        assert!(
+            holders.contains(&new),
+            "seed {seed}: only a node with the entry can win"
+        );
+        let leader = cluster.node(new).unwrap();
+        assert!(leader.term() > old_term);
+        let log = leader.log().unwrap();
+        let committed = &log[..leader.commit_index().get() as usize];
+        assert_eq!(committed.last().unwrap().term, leader.term(), "seed {seed}");
+        assert_eq!(committed.last().unwrap().command, Command::Noop);
+        assert_eq!(log[index.get() as usize - 1].term, old_term);
+
+        cluster.restart(old);
+        settle(&mut cluster, &mut checker, 500);
+        for node in cluster.nodes() {
+            assert_eq!(commands(node.applied()), [put(1)], "seed {seed}");
+        }
+    }
+}
+
+#[test]
+fn committed_writes_survive_a_leader_crash_and_the_old_leader_catches_up() {
+    for seed in 0..20 {
+        let mut cluster = RaftCluster::new(5, seed);
+        let mut checker = Checker::default();
+        let old = settle(&mut cluster, &mut checker, 500);
+        for n in 0..5 {
+            cluster.propose(put(n)).unwrap();
+        }
+        settle(&mut cluster, &mut checker, 200);
+        cluster.crash(old);
+        let new = settle(&mut cluster, &mut checker, 1000);
+        assert_ne!(new, old);
+        for n in 5..10 {
+            cluster.propose(put(n)).unwrap();
+        }
+        settle(&mut cluster, &mut checker, 200);
+        cluster.restart(old);
+        settle(&mut cluster, &mut checker, 500);
+        let expected: Vec<Command> = (0..10).map(put).collect();
+        for node in cluster.nodes() {
+            assert_eq!(commands(node.applied()), expected, "seed {seed}");
+        }
+    }
+}
