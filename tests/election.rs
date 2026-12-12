@@ -144,11 +144,20 @@ fn minority_partition_cannot_elect_and_healing_restores_one_leader() {
     cluster.net_mut().set_partition(&minority, &majority, true);
     let (leader, _) = elect(&mut cluster, 500);
     assert!(majority.contains(&leader), "leader from majority side");
-    for _ in 0..200 {
+    // No heartbeats until AppendEntries (item 6), so majority leaders
+    // churn as followers time out; the invariant is that any leader
+    // comes from the majority side and there is never more than one.
+    let mut majority_leaders = 0;
+    for _ in 0..500 {
         cluster.tick();
-        assert_eq!(cluster.leaders().len(), 1, "minority never elects");
-        assert!(majority.contains(&cluster.leaders()[0].0));
+        let leaders = cluster.leaders();
+        assert!(leaders.len() <= 1, "never two leaders: {leaders:?}");
+        if let Some((id, _)) = leaders.first() {
+            assert!(majority.contains(id), "minority never elects");
+            majority_leaders += 1;
+        }
     }
+    assert!(majority_leaders > 0, "majority side keeps electing");
     cluster.net_mut().set_partition(&minority, &majority, false);
     // Minority campaigns raised its term while cut off, so after healing
     // the old leader steps down and exactly one leader remains.
