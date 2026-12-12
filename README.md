@@ -43,6 +43,31 @@ are dropped when polled; healing it does not replay messages already lost.
 This transport uses no sockets, threads or wall clock. Raft timers,
 elections and TCP are separate work.
 
+## Log replication
+
+`ballot::raft::Raft` is a full Raft node: it runs elections with RequestVote and
+replicates the log with AppendEntries. Call `propose` on the leader to append a
+command. The leader sends new entries to each follower, tracks the next and
+matching index per follower, and commits an entry once a majority stores it.
+Committed entries are applied in log order.
+
+- A new leader appends a no-op from its own term. It only commits by
+  counting replicas for entries from its current term, so an older entry
+  commits along with that no-op and never on its own (Figure 8 in the Raft
+  paper).
+- A follower accepts entries only when the entry just before them matches
+  its log. On a mismatch it tells the leader where to retry, skipping a
+  whole conflicting term at once. It cuts its log only at the first real
+  conflict and saves new entries before it replies.
+- The leader sends heartbeats every few ticks, well inside the election
+  timeout, so a healthy leader keeps its term.
+
+`ballot::raft::RaftCluster` runs nodes over the simulated network and can crash
+and restart them. `tests/replication.rs` checks after every tick that no term
+has two leaders, logs that share an index and term share the whole prefix
+before it, and a committed entry never changes, across seeds with drops,
+delay, reordering, partitions and crashes.
+
 ## License
 
 MIT

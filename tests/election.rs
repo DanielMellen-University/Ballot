@@ -144,8 +144,8 @@ fn minority_partition_cannot_elect_and_healing_restores_one_leader() {
     cluster.net_mut().set_partition(&minority, &majority, true);
     let (leader, _) = elect(&mut cluster, 500);
     assert!(majority.contains(&leader), "leader from majority side");
-    // No heartbeats until AppendEntries (item 6), so majority leaders
-    // churn as followers time out; the invariant is that any leader
+    // The election-only cluster sends no heartbeats (those live in
+    // `raft`), so majority leaders churn as followers time out; the invariant is that any leader
     // comes from the majority side and there is never more than one.
     let mut majority_leaders = 0;
     for _ in 0..500 {
