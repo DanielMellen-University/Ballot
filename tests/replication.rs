@@ -362,3 +362,96 @@ fn committed_writes_survive_a_leader_crash_and_the_old_leader_catches_up() {
         }
     }
 }
+
+/// SplitMix64 for choosing faults in the chaos test.
+fn next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Writes under drops, delay, reorder, partitions and crashes, with the
+/// safety checker running every tick. Then heal and check convergence.
+fn chaos(size: usize, seed: u64) {
+    let ids: Vec<NodeId> = (1..=size as u64).map(id).collect();
+    let mut cluster = RaftCluster::new(size, seed);
+    let mut checker = Checker::default();
+    let mut rng = seed ^ 0x5eed;
+    assert!(cluster.net_mut().set_drop_per_thousand(100));
+    assert!(cluster.net_mut().set_delay_range(0, 3));
+    cluster.net_mut().set_reorder_same_tick(true);
+    let mut proposed = 0;
+    for t in 0..1200u64 {
+        if t % 100 == 0 {
+            cluster.net_mut().set_partition(&ids, &ids, false);
+            for &node in &ids {
+                cluster.restart(node);
+            }
+            let pick = ids[next(&mut rng) as usize % size];
+            match next(&mut rng) % 4 {
+                0 => {}
+                1 => {
+                    let rest: Vec<NodeId> = ids.iter().copied().filter(|&n| n != pick).collect();
+                    cluster.net_mut().set_partition(&[pick], &rest, true);
+                }
+                2 => {
+                    let cut = (next(&mut rng) as usize % size, size / 2);
+                    let minority: Vec<NodeId> =
+                        (0..cut.1).map(|k| ids[(cut.0 + k) % size]).collect();
+                    let majority: Vec<NodeId> = ids
+                        .iter()
+                        .copied()
+                        .filter(|n| !minority.contains(n))
+                        .collect();
+                    cluster.net_mut().set_partition(&minority, &majority, true);
+                }
+                _ => cluster.crash(pick),
+            }
+        }
+        if t % 8 == 0 && cluster.propose(put(proposed)).is_ok() {
+            proposed += 1;
+        }
+        tick(&mut cluster, &mut checker, 1);
+    }
+
+    cluster.net_mut().set_partition(&ids, &ids, false);
+    assert!(cluster.net_mut().set_drop_per_thousand(0));
+    cluster.net_mut().set_delay(0);
+    cluster.net_mut().set_reorder_same_tick(false);
+    for &node in &ids {
+        cluster.restart(node);
+    }
+    let leader = settle(&mut cluster, &mut checker, 3000);
+    let applied = commands(cluster.node(leader).unwrap().applied());
+    assert!(
+        !applied.is_empty(),
+        "size {size} seed {seed}: some writes commit"
+    );
+    let mut unique = applied.clone();
+    unique.sort_by_key(|c| format!("{c:?}"));
+    unique.dedup();
+    assert_eq!(
+        unique.len(),
+        applied.len(),
+        "size {size} seed {seed}: no write applied twice"
+    );
+    for node in cluster.nodes() {
+        assert_eq!(commands(node.applied()), applied, "size {size} seed {seed}");
+    }
+}
+
+#[test]
+fn three_node_replication_survives_faults_across_seeds() {
+    for seed in 0..25 {
+        chaos(3, seed);
+    }
+}
+
+#[test]
+fn five_node_replication_survives_faults_across_seeds() {
+    for seed in 0u64..25 {
+        chaos(5, seed.wrapping_mul(0x2545_f491).wrapping_add(11));
+    }
+}
