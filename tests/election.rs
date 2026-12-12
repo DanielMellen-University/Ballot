@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
 
 use ballot::{
-    consensus::Role,
-    election::Cluster,
-    types::{NodeId, Term},
+    consensus::{Node, Role},
+    election::{Cluster, ElectionMessage, Elector, RequestVote},
+    log::{Command, Entry},
+    sim_network::Message,
+    storage::{MemStorage, Storage},
+    types::{LogIndex, NodeId, Term},
 };
 
 /// Tick until a leader emerges, asserting no term ever has two leaders.
@@ -81,4 +84,54 @@ fn split_votes_resolve_with_randomized_timeouts() {
         assert!(term > Term::new(1), "seed {seed}: retry in a later term");
         assert_eq!(cluster.leaders().len(), 1, "seed {seed}");
     }
+}
+
+fn ask(
+    voter: &mut Elector<MemStorage>,
+    candidate: u64,
+    term: u64,
+    last_log_index: u64,
+    last_log_term: u64,
+) -> bool {
+    let replies = voter.handle(Message {
+        from: NodeId::new(candidate),
+        to: voter.id(),
+        payload: ElectionMessage::RequestVote(RequestVote {
+            term: Term::new(term),
+            candidate: NodeId::new(candidate),
+            last_log_index: LogIndex::new(last_log_index),
+            last_log_term: Term::new(last_log_term),
+        }),
+    });
+    match replies[0].payload {
+        ElectionMessage::Reply(reply) => reply.granted,
+        other => panic!("expected reply, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_voter_grants_one_vote_per_term_and_rejects_stale_terms() {
+    let node = Node::open(NodeId::new(1), MemStorage::default()).unwrap();
+    let mut voter = Elector::new(node, vec![NodeId::new(2), NodeId::new(3)], 9);
+    assert!(ask(&mut voter, 2, 3, 0, 0), "first candidate in term 3");
+    assert!(ask(&mut voter, 2, 3, 0, 0), "same candidate again");
+    assert!(!ask(&mut voter, 3, 3, 0, 0), "second candidate in term 3");
+    assert!(!ask(&mut voter, 3, 2, 0, 0), "stale term");
+    assert!(ask(&mut voter, 3, 4, 0, 0), "new term resets the vote");
+}
+
+#[test]
+fn a_voter_rejects_a_candidate_with_a_stale_log() {
+    let mut store = MemStorage::default();
+    store
+        .append(&[
+            Entry::new(LogIndex::new(1), Term::new(2), Command::Noop),
+            Entry::new(LogIndex::new(2), Term::new(2), Command::Noop),
+        ])
+        .unwrap();
+    let node = Node::open(NodeId::new(1), store).unwrap();
+    let mut voter = Elector::new(node, vec![NodeId::new(2), NodeId::new(3)], 9);
+    assert!(!ask(&mut voter, 2, 3, 1, 2), "shorter log, same last term");
+    assert!(!ask(&mut voter, 2, 3, 9, 1), "longer log, older last term");
+    assert!(ask(&mut voter, 2, 3, 2, 2), "log at least as up to date");
 }
