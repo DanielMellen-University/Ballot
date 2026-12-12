@@ -50,30 +50,6 @@ pub fn majority(cluster_size: usize) -> usize {
     cluster_size / 2 + 1
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn log_freshness_compares_term_before_length() {
-        let t = Term::new;
-        let i = LogIndex::new;
-        assert!(log_up_to_date(t(3), i(1), t(2), i(9)));
-        assert!(!log_up_to_date(t(2), i(9), t(3), i(1)));
-        assert!(log_up_to_date(t(3), i(5), t(3), i(5)));
-        assert!(!log_up_to_date(t(3), i(4), t(3), i(5)));
-        assert!(log_up_to_date(t(0), i(0), t(0), i(0)));
-    }
-
-    #[test]
-    fn majority_is_half_plus_one() {
-        assert_eq!(majority(1), 1);
-        assert_eq!(majority(3), 2);
-        assert_eq!(majority(5), 3);
-        assert_eq!(majority(4), 3);
-    }
-}
-
 use std::collections::BTreeSet;
 
 use crate::consensus::{Node, Role, TermObservation};
@@ -271,5 +247,29 @@ impl<S: Storage> Elector<S> {
             let term = self.term();
             self.become_leader(term);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_freshness_compares_term_before_length() {
+        let t = Term::new;
+        let i = LogIndex::new;
+        assert!(log_up_to_date(t(3), i(1), t(2), i(9)));
+        assert!(!log_up_to_date(t(2), i(9), t(3), i(1)));
+        assert!(log_up_to_date(t(3), i(5), t(3), i(5)));
+        assert!(!log_up_to_date(t(3), i(4), t(3), i(5)));
+        assert!(log_up_to_date(t(0), i(0), t(0), i(0)));
+    }
+
+    #[test]
+    fn majority_is_half_plus_one() {
+        assert_eq!(majority(1), 1);
+        assert_eq!(majority(3), 2);
+        assert_eq!(majority(5), 3);
+        assert_eq!(majority(4), 3);
     }
 }
