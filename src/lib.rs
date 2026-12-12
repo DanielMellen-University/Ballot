@@ -8,6 +8,7 @@
 //! See `DESIGN.md`, `ROADMAP.md` and `BACKLOG.md` for the plan.
 
 pub mod consensus;
+pub mod election;
 pub mod log;
 pub mod sim_network;
 pub mod storage;
