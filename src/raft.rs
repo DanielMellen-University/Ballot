@@ -1,0 +1,1096 @@
+//! Raft log replication.
+//!
+//! [`Raft`] is one node that runs both halves of Raft: elections with
+//! RequestVote, and log replication with AppendEntries. A leader appends
+//! client commands to its log, sends them to every follower, and commits an
+//! entry once a majority stores it. Followers accept entries only when the
+//! entry just before them matches their own log, and drop any conflicting
+//! suffix the leader overwrites. Committed entries are applied in log order.
+//!
+//! The leader sends AppendEntries every [`HEARTBEAT_INTERVAL`] ticks, even
+//! with nothing new, so followers keep resetting their election timers and a
+//! healthy leader is never challenged.
+//!
+//! [`RaftCluster`] wires nodes through the simulated network, with crash
+//! and restart, for tests.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use crate::consensus::{CampaignError, Node, Role, TermObservation};
+use crate::election::{
+    RequestVote, RequestVoteReply, TIMEOUT_MAX, TIMEOUT_MIN, log_up_to_date, majority,
+};
+use crate::log::{Command, Entry};
+use crate::sim_network::{Message, SimNetwork};
+use crate::storage::{MemStorage, Storage, StorageError};
+use crate::types::{LogIndex, NodeId, Term};
+
+/// Ticks between leader heartbeats. Well under [`TIMEOUT_MIN`] so a
+/// follower hears from a live leader several times per election timeout.
+pub const HEARTBEAT_INTERVAL: u64 = 3;
+
+/// Most entries sent in one AppendEntries.
+pub const MAX_BATCH: u64 = 64;
+
+/// AppendEntries RPC arguments. With no entries it is a heartbeat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppendEntries {
+    pub term: Term,
+    pub leader_id: NodeId,
+    /// Index of the entry just before `entries`.
+    pub prev_log_index: LogIndex,
+    /// Term of the entry at `prev_log_index`.
+    pub prev_log_term: Term,
+    pub entries: Vec<Entry>,
+    /// The leader's commit index.
+    pub leader_commit: LogIndex,
+}
+
+/// AppendEntries RPC reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppendEntriesReply {
+    pub term: Term,
+    pub success: bool,
+    /// On success, the last index where the follower now matches the leader.
+    pub match_index: LogIndex,
+    /// On failure, the index the leader should try sending from next.
+    pub conflict_index: LogIndex,
+}
+
+/// Every message a Raft node sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RaftMessage {
+    RequestVote(RequestVote),
+    RequestVoteReply(RequestVoteReply),
+    AppendEntries(AppendEntries),
+    AppendEntriesReply(AppendEntriesReply),
+}
+
+/// Why a proposal was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProposeError {
+    /// Only the leader takes writes. Carries the leader this node knows, if any.
+    NotLeader {
+        leader: Option<NodeId>,
+    },
+    Storage(StorageError),
+}
+
+impl fmt::Display for ProposeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotLeader { leader: Some(id) } => write!(f, "not the leader, try {id}"),
+            Self::NotLeader { leader: None } => f.write_str("not the leader, leader unknown"),
+            Self::Storage(err) => write!(f, "could not append: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for ProposeError {}
+
+impl From<StorageError> for ProposeError {
+    fn from(err: StorageError) -> Self {
+        Self::Storage(err)
+    }
+}
+
+/// A command the leader appended, and the AppendEntries that carry it.
+#[derive(Debug)]
+pub struct Proposal {
+    pub index: LogIndex,
+    pub term: Term,
+    pub messages: Vec<Message<RaftMessage>>,
+}
+
+/// What the leader knows about one follower's log.
+#[derive(Debug, Clone, Copy)]
+struct Progress {
+    /// Next entry to send.
+    next: LogIndex,
+    /// Highest entry known to match the leader's log.
+    matched: LogIndex,
+}
+
+type Outbox = Vec<Message<RaftMessage>>;
+
+/// One Raft node: elections, replication and the commit index.
+pub struct Raft<S: Storage> {
+    node: Node<S>,
+    peers: Vec<NodeId>,
+    rng: u64,
+    elapsed: u64,
+    timeout: u64,
+    votes: BTreeSet<NodeId>,
+    leader: Option<NodeId>,
+    commit_index: LogIndex,
+    /// Committed entries applied so far, in log order.
+    applied: Vec<Entry>,
+    heartbeat_elapsed: u64,
+    /// Leader only: progress per peer.
+    progress: BTreeMap<NodeId, Progress>,
+}
+
+impl<S: Storage> Raft<S> {
+    /// Wrap a node that loaded its term, vote and log from storage. The
+    /// commit index starts at zero and is relearned from the leader.
+    pub fn new(node: Node<S>, peers: Vec<NodeId>, seed: u64) -> Self {
+        let rng = seed ^ node.id().get().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut raft = Self {
+            node,
+            peers,
+            rng,
+            elapsed: 0,
+            timeout: TIMEOUT_MIN,
+            votes: BTreeSet::new(),
+            leader: None,
+            commit_index: LogIndex::ZERO,
+            applied: Vec::new(),
+            heartbeat_elapsed: 0,
+            progress: BTreeMap::new(),
+        };
+        raft.reroll_timeout();
+        raft
+    }
+
+    pub fn id(&self) -> NodeId {
+        self.node.id()
+    }
+
+    pub fn peers(&self) -> &[NodeId] {
+        &self.peers
+    }
+
+    pub fn role(&self) -> Role {
+        self.node.role()
+    }
+
+    pub fn term(&self) -> Term {
+        self.node.term()
+    }
+
+    /// Leader this node knows for its current term, if any.
+    pub fn leader(&self) -> Option<NodeId> {
+        self.leader
+    }
+
+    /// Highest log index known to be committed.
+    pub fn commit_index(&self) -> LogIndex {
+        self.commit_index
+    }
+
+    /// Entries applied so far, in log order. Always the committed prefix.
+    pub fn applied(&self) -> &[Entry] {
+        &self.applied
+    }
+
+    /// Index of the last applied entry.
+    pub fn last_applied(&self) -> LogIndex {
+        LogIndex::new(self.applied.len() as u64)
+    }
+
+    /// Leader only: highest index known to match on `peer`.
+    pub fn match_index(&self, peer: NodeId) -> Option<LogIndex> {
+        self.progress.get(&peer).map(|p| p.matched)
+    }
+
+    /// Leader only: next index the leader will send `peer`.
+    pub fn next_index(&self, peer: NodeId) -> Option<LogIndex> {
+        self.progress.get(&peer).map(|p| p.next)
+    }
+
+    /// Every entry in the log, in order.
+    pub fn log(&self) -> Result<Vec<Entry>, StorageError> {
+        let store = self.node.storage();
+        store.entries(store.first_index()?, store.last_index()?.next())
+    }
+
+    /// Give back the storage backend, for example to restart the node.
+    pub fn into_storage(self) -> S {
+        self.node.into_storage()
+    }
+
+    /// Force the next election timeout to fire after `ticks`.
+    pub fn set_timeout(&mut self, ticks: u64) {
+        self.timeout = ticks;
+        self.elapsed = 0;
+    }
+
+    fn random(&mut self) -> u64 {
+        // SplitMix64, same as the election module.
+        self.rng = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn reroll_timeout(&mut self) {
+        self.timeout = TIMEOUT_MIN + self.random() % (TIMEOUT_MAX - TIMEOUT_MIN);
+        self.elapsed = 0;
+    }
+
+    fn cluster_size(&self) -> usize {
+        self.peers.len() + 1
+    }
+
+    fn message(&self, to: NodeId, payload: RaftMessage) -> Message<RaftMessage> {
+        Message {
+            from: self.id(),
+            to,
+            payload,
+        }
+    }
+
+    /// Advance one tick. Followers and candidates campaign when their
+    /// election timeout runs out; leaders send heartbeats.
+    pub fn tick(&mut self) -> Result<Outbox, StorageError> {
+        if self.role() == Role::Leader {
+            self.heartbeat_elapsed += 1;
+            if self.heartbeat_elapsed >= HEARTBEAT_INTERVAL {
+                self.heartbeat_elapsed = 0;
+                return self.broadcast_append();
+            }
+            return Ok(Vec::new());
+        }
+        self.elapsed += 1;
+        if self.elapsed < self.timeout {
+            return Ok(Vec::new());
+        }
+        self.campaign()
+    }
+
+    fn campaign(&mut self) -> Result<Outbox, StorageError> {
+        let term = match self.node.start_campaign() {
+            Ok(term) => term,
+            Err(CampaignError::TermExhausted) => {
+                self.reroll_timeout();
+                return Ok(Vec::new());
+            }
+            Err(CampaignError::Storage(err)) => return Err(err),
+        };
+        self.leader = None;
+        self.votes = BTreeSet::from([self.id()]);
+        self.reroll_timeout();
+        if self.votes.len() >= majority(self.cluster_size()) {
+            return self.become_leader(term);
+        }
+        let (last_log_index, last_log_term) = self.node.last_log()?;
+        let request = RequestVote {
+            term,
+            candidate: self.id(),
+            last_log_index,
+            last_log_term,
+        };
+        Ok(self
+            .peers
+            .iter()
+            .map(|&to| self.message(to, RaftMessage::RequestVote(request)))
+            .collect())
+    }
+
+    /// Take leadership for `term` and append a no-op from it, so entries
+    /// left by older terms can commit once the no-op does.
+    fn become_leader(&mut self, term: Term) -> Result<Outbox, StorageError> {
+        if !self.node.confirm_campaign(term) {
+            return Ok(Vec::new());
+        }
+        self.leader = Some(self.id());
+        let index = self.node.storage().last_index()?.next();
+        self.node
+            .storage_mut()
+            .append(&[Entry::new(index, term, Command::Noop)])?;
+        self.heartbeat_elapsed = 0;
+        self.progress = self
+            .peers
+            .iter()
+            .map(|&peer| {
+                let progress = Progress {
+                    next: index,
+                    matched: LogIndex::ZERO,
+                };
+                (peer, progress)
+            })
+            .collect();
+        self.advance_commit()?;
+        self.broadcast_append()
+    }
+
+    /// Append a client command to the leader's log and send it to every
+    /// follower. Refused on any node that is not the leader.
+    pub fn propose(&mut self, command: Command) -> Result<Proposal, ProposeError> {
+        if self.role() != Role::Leader {
+            return Err(ProposeError::NotLeader {
+                leader: self.leader,
+            });
+        }
+        let term = self.term();
+        let index = self.node.storage().last_index()?.next();
+        self.node
+            .storage_mut()
+            .append(&[Entry::new(index, term, command)])?;
+        self.advance_commit()?;
+        let messages = self.broadcast_append()?;
+        Ok(Proposal {
+            index,
+            term,
+            messages,
+        })
+    }
+
+    fn broadcast_append(&mut self) -> Result<Outbox, StorageError> {
+        let peers = self.peers.clone();
+        peers.into_iter().map(|peer| self.append_to(peer)).collect()
+    }
+
+    /// AppendEntries for `peer` starting at its next index.
+    fn append_to(&self, peer: NodeId) -> Result<Message<RaftMessage>, StorageError> {
+        let store = self.node.storage();
+        let end = store.last_index()?.next();
+        let next = self.progress[&peer].next.min(end);
+        let prev_log_index = next.prev().unwrap_or(LogIndex::ZERO);
+        let batch_end = LogIndex::new(next.get().saturating_add(MAX_BATCH)).min(end);
+        let request = AppendEntries {
+            term: self.term(),
+            leader_id: self.id(),
+            prev_log_index,
+            prev_log_term: store.term_at(prev_log_index)?,
+            entries: store.entries(next, batch_end)?,
+            leader_commit: self.commit_index,
+        };
+        Ok(self.message(peer, RaftMessage::AppendEntries(request)))
+    }
+
+    /// Handle one incoming message, returning any messages to send.
+    pub fn handle(&mut self, message: Message<RaftMessage>) -> Result<Outbox, StorageError> {
+        match message.payload {
+            RaftMessage::RequestVote(request) => {
+                let reply = self.handle_request_vote(request)?;
+                Ok(vec![self.message(
+                    message.from,
+                    RaftMessage::RequestVoteReply(reply),
+                )])
+            }
+            RaftMessage::RequestVoteReply(reply) => self.handle_vote_reply(message.from, reply),
+            RaftMessage::AppendEntries(request) => {
+                let reply = self.handle_append(request)?;
+                Ok(vec![self.message(
+                    message.from,
+                    RaftMessage::AppendEntriesReply(reply),
+                )])
+            }
+            RaftMessage::AppendEntriesReply(reply) => self.handle_append_reply(message.from, reply),
+        }
+    }
+
+    /// Save a newer term and forget this term's leader and votes.
+    fn observe(&mut self, term: Term) -> Result<TermObservation, StorageError> {
+        let seen = self.node.observe_term(term)?;
+        if seen == TermObservation::Advanced {
+            self.leader = None;
+            self.votes.clear();
+        }
+        Ok(seen)
+    }
+
+    fn handle_request_vote(
+        &mut self,
+        request: RequestVote,
+    ) -> Result<RequestVoteReply, StorageError> {
+        if request.term < self.term() {
+            return Ok(RequestVoteReply {
+                term: self.term(),
+                granted: false,
+            });
+        }
+        self.observe(request.term)?;
+        let already_voted =
+            matches!(self.node.voted_for(), Some(other) if other != request.candidate);
+        let (my_index, my_term) = self.node.last_log()?;
+        let fresh = log_up_to_date(
+            request.last_log_term,
+            request.last_log_index,
+            my_term,
+            my_index,
+        );
+        let granted = !already_voted && fresh && self.role() != Role::Leader;
+        if granted {
+            self.node.grant_vote(request.candidate)?;
+            self.reroll_timeout();
+        }
+        Ok(RequestVoteReply {
+            term: self.term(),
+            granted,
+        })
+    }
+
+    fn handle_vote_reply(
+        &mut self,
+        from: NodeId,
+        reply: RequestVoteReply,
+    ) -> Result<Outbox, StorageError> {
+        if reply.term > self.term() {
+            self.observe(reply.term)?;
+            return Ok(Vec::new());
+        }
+        if self.role() != Role::Candidate || reply.term != self.term() || !reply.granted {
+            return Ok(Vec::new());
+        }
+        self.votes.insert(from);
+        if self.votes.len() >= majority(self.cluster_size()) {
+            let term = self.term();
+            return self.become_leader(term);
+        }
+        Ok(Vec::new())
+    }
+
+    /// Follower side of AppendEntries. Entries are saved before the reply
+    /// is built, so a success reply always means the entries are stored.
+    fn handle_append(
+        &mut self,
+        request: AppendEntries,
+    ) -> Result<AppendEntriesReply, StorageError> {
+        let reject = |term, conflict_index| AppendEntriesReply {
+            term,
+            success: false,
+            match_index: LogIndex::ZERO,
+            conflict_index,
+        };
+        if request.term < self.term() {
+            return Ok(reject(self.term(), LogIndex::ZERO));
+        }
+        self.observe(request.term)?;
+        debug_assert_ne!(self.role(), Role::Leader, "two leaders in one term");
+        self.node.step_down();
+        self.leader = Some(request.leader_id);
+        self.reroll_timeout();
+        let term = self.term();
+
+        let store = self.node.storage();
+        let last = store.last_index()?;
+        if request.prev_log_index > last {
+            return Ok(reject(term, last.next()));
+        }
+        let local_prev_term = store.term_at(request.prev_log_index)?;
+        if local_prev_term != request.prev_log_term {
+            // Skip back over the whole conflicting term in one round trip.
+            // Committed entries always match, so the scan stops above them.
+            let mut first = request.prev_log_index;
+            while let Some(before) = first.prev() {
+                if before <= self.commit_index || store.term_at(before)? != local_prev_term {
+                    break;
+                }
+                first = before;
+            }
+            return Ok(reject(term, first));
+        }
+
+        // Keep entries that already match; cut the log only at the first
+        // real conflict, so a late duplicate never erases newer entries.
+        let mut new_from = request.entries.len();
+        for (i, entry) in request.entries.iter().enumerate() {
+            if entry.index > last || store.term_at(entry.index)? != entry.term {
+                new_from = i;
+                break;
+            }
+        }
+        if let Some(first_new) = request.entries.get(new_from) {
+            if first_new.index <= last {
+                assert!(
+                    first_new.index > self.commit_index,
+                    "leader tried to overwrite committed entry {}",
+                    first_new.index
+                );
+                self.node.storage_mut().truncate_from(first_new.index)?;
+            }
+            self.node
+                .storage_mut()
+                .append(&request.entries[new_from..])?;
+        }
+
+        let last_new = LogIndex::new(request.prev_log_index.get() + request.entries.len() as u64);
+        let commit = request.leader_commit.min(last_new);
+        if commit > self.commit_index {
+            self.commit_index = commit;
+            self.apply()?;
+        }
+        Ok(AppendEntriesReply {
+            term,
+            success: true,
+            match_index: last_new,
+            conflict_index: last_new.next(),
+        })
+    }
+
+    /// Leader side of an AppendEntries reply.
+    fn handle_append_reply(
+        &mut self,
+        from: NodeId,
+        reply: AppendEntriesReply,
+    ) -> Result<Outbox, StorageError> {
+        if reply.term > self.term() {
+            self.observe(reply.term)?;
+            return Ok(Vec::new());
+        }
+        if self.role() != Role::Leader || reply.term != self.term() {
+            return Ok(Vec::new());
+        }
+        let last = self.node.storage().last_index()?;
+        let Some(progress) = self.progress.get_mut(&from) else {
+            return Ok(Vec::new());
+        };
+        if reply.success {
+            // Replies can arrive late or out of order, so match only grows.
+            progress.matched = progress.matched.max(reply.match_index);
+            progress.next = progress.next.max(progress.matched.next());
+            let behind = progress.next <= last;
+            self.advance_commit()?;
+            if behind {
+                return Ok(vec![self.append_to(from)?]);
+            }
+            return Ok(Vec::new());
+        }
+        progress.next = reply
+            .conflict_index
+            .min(last.next())
+            .max(progress.matched.next());
+        Ok(vec![self.append_to(from)?])
+    }
+
+    /// Commit the highest entry from the current term that a majority
+    /// stores. Entries from older terms are never committed by counting
+    /// replicas; they commit along with a later current-term entry.
+    /// Without this rule a leader could commit an entry that a later
+    /// leader overwrites (Figure 8 in the Raft paper).
+    fn advance_commit(&mut self) -> Result<(), StorageError> {
+        let store = self.node.storage();
+        let term = self.term();
+        let needed = majority(self.cluster_size());
+        let mut index = store.last_index()?;
+        while index > self.commit_index {
+            let entry_term = store.term_at(index)?;
+            if entry_term < term {
+                break;
+            }
+            let replicas = 1 + self
+                .progress
+                .values()
+                .filter(|p| p.matched >= index)
+                .count();
+            if entry_term == term && replicas >= needed {
+                self.commit_index = index;
+                break;
+            }
+            index = index.prev().expect("index is above the commit index");
+        }
+        self.apply()
+    }
+
+    /// Apply committed entries that have not been applied yet, in order.
+    fn apply(&mut self) -> Result<(), StorageError> {
+        let next = self.last_applied().next();
+        if next > self.commit_index {
+            return Ok(());
+        }
+        let entries = self
+            .node
+            .storage()
+            .entries(next, self.commit_index.next())?;
+        self.applied.extend(entries);
+        Ok(())
+    }
+}
+
+/// A whole cluster of Raft nodes on the simulated network, for tests.
+/// One [`RaftCluster::tick`] ticks every live node, then delivers every
+/// ready message (and the replies it causes) before simulated time moves.
+pub struct RaftCluster {
+    nodes: Vec<Raft<MemStorage>>,
+    down: BTreeSet<NodeId>,
+    net: SimNetwork<RaftMessage>,
+    seed: u64,
+}
+
+impl RaftCluster {
+    /// Nodes `1..=size`, each seeded from `seed` and its own id.
+    pub fn new(size: usize, seed: u64) -> Self {
+        let ids: Vec<NodeId> = (1..=size as u64).map(NodeId::new).collect();
+        let nodes = ids
+            .iter()
+            .map(|&id| {
+                let peers = ids.iter().copied().filter(|&p| p != id).collect();
+                let node = Node::open(id, MemStorage::default()).expect("fresh storage");
+                Raft::new(node, peers, seed)
+            })
+            .collect();
+        Self {
+            nodes,
+            down: BTreeSet::new(),
+            net: SimNetwork::new(seed),
+            seed,
+        }
+    }
+
+    /// Every node, crashed ones included.
+    pub fn nodes(&self) -> &[Raft<MemStorage>] {
+        &self.nodes
+    }
+
+    pub fn node(&self, id: NodeId) -> Option<&Raft<MemStorage>> {
+        self.nodes.iter().find(|n| n.id() == id)
+    }
+
+    pub fn node_mut(&mut self, id: NodeId) -> Option<&mut Raft<MemStorage>> {
+        self.nodes.iter_mut().find(|n| n.id() == id)
+    }
+
+    /// Configure drops, delay, reorder or partitions on the network.
+    pub fn net_mut(&mut self) -> &mut SimNetwork<RaftMessage> {
+        &mut self.net
+    }
+
+    pub fn is_down(&self, id: NodeId) -> bool {
+        self.down.contains(&id)
+    }
+
+    /// Live nodes that believe they lead, with their terms.
+    pub fn leaders(&self) -> Vec<(NodeId, Term)> {
+        self.nodes
+            .iter()
+            .filter(|n| n.role() == Role::Leader && !self.is_down(n.id()))
+            .map(|n| (n.id(), n.term()))
+            .collect()
+    }
+
+    /// The live leader with the highest term. A partitioned old leader can
+    /// still think it leads, but a newer term always wins.
+    pub fn leader(&self) -> Option<NodeId> {
+        self.leaders()
+            .into_iter()
+            .max_by_key(|&(_, term)| term)
+            .map(|(id, _)| id)
+    }
+
+    /// Propose on the current leader.
+    pub fn propose(&mut self, command: Command) -> Result<LogIndex, ProposeError> {
+        let leader = self
+            .leader()
+            .ok_or(ProposeError::NotLeader { leader: None })?;
+        self.propose_to(leader, command)
+    }
+
+    /// Propose on one node, leader or not.
+    pub fn propose_to(&mut self, id: NodeId, command: Command) -> Result<LogIndex, ProposeError> {
+        let node = self
+            .node_mut(id)
+            .ok_or(ProposeError::NotLeader { leader: None })?;
+        let proposal = node.propose(command)?;
+        for message in proposal.messages {
+            self.net.send(message.from, message.to, message.payload);
+        }
+        Ok(proposal.index)
+    }
+
+    /// Stop a node. It stops ticking and every message to it is lost.
+    pub fn crash(&mut self, id: NodeId) {
+        self.down.insert(id);
+    }
+
+    /// Bring a crashed node back from its storage. Term, vote and log
+    /// survive; role, commit index and applied entries start over.
+    pub fn restart(&mut self, id: NodeId) {
+        if !self.down.remove(&id) {
+            return;
+        }
+        let Some(position) = self.nodes.iter().position(|n| n.id() == id) else {
+            return;
+        };
+        let old = self.nodes.remove(position);
+        let peers = old.peers().to_vec();
+        let node = Node::open(id, old.into_storage()).expect("memory storage");
+        let seed = self.seed ^ self.net.now();
+        self.nodes.insert(position, Raft::new(node, peers, seed));
+    }
+
+    pub fn tick(&mut self) {
+        let mut outgoing = Vec::new();
+        for node in &mut self.nodes {
+            if !self.down.contains(&node.id()) {
+                outgoing.extend(node.tick().expect("memory storage"));
+            }
+        }
+        for message in outgoing {
+            self.net.send(message.from, message.to, message.payload);
+        }
+        while let Some(message) = self.net.pop_ready() {
+            if self.down.contains(&message.to) {
+                continue;
+            }
+            let Some(node) = self.nodes.iter_mut().find(|n| n.id() == message.to) else {
+                continue;
+            };
+            for reply in node.handle(message).expect("memory storage") {
+                self.net.send(reply.from, reply.to, reply.payload);
+            }
+        }
+        self.net.advance(1);
+    }
+
+    /// Tick until some live node leads or `max_ticks` pass.
+    pub fn run_until_leader(&mut self, max_ticks: u64) -> Option<(NodeId, Term)> {
+        for _ in 0..max_ticks {
+            if let Some(id) = self.leader() {
+                return self.node(id).map(|n| (id, n.term()));
+            }
+            self.tick();
+        }
+        self.leader()
+            .and_then(|id| self.node(id).map(|n| (id, n.term())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{HardState, MemStorage};
+
+    fn id(n: u64) -> NodeId {
+        NodeId::new(n)
+    }
+
+    fn entry(index: u64, term: u64) -> Entry {
+        let command = Command::Put {
+            key: format!("{index}/{term}").into_bytes(),
+            value: b"v".to_vec(),
+        };
+        Entry::new(LogIndex::new(index), Term::new(term), command)
+    }
+
+    /// Node 1 in `term`, with one log entry per listed term.
+    fn node(term: u64, terms: &[u64], peers: u64) -> Raft<MemStorage> {
+        let mut store = MemStorage::default();
+        let entries: Vec<Entry> = (1..)
+            .zip(terms)
+            .map(|(index, &term)| entry(index, term))
+            .collect();
+        store.append(&entries).unwrap();
+        store
+            .save_hard_state(HardState {
+                term: Term::new(term),
+                voted_for: None,
+            })
+            .unwrap();
+        let peers = (2..=peers + 1).map(id).collect();
+        Raft::new(Node::open(id(1), store).unwrap(), peers, 5)
+    }
+
+    fn append(
+        raft: &mut Raft<MemStorage>,
+        term: u64,
+        prev: (u64, u64),
+        entries: Vec<Entry>,
+        leader_commit: u64,
+    ) -> AppendEntriesReply {
+        let request = AppendEntries {
+            term: Term::new(term),
+            leader_id: id(2),
+            prev_log_index: LogIndex::new(prev.0),
+            prev_log_term: Term::new(prev.1),
+            entries,
+            leader_commit: LogIndex::new(leader_commit),
+        };
+        let out = raft
+            .handle(Message {
+                from: id(2),
+                to: id(1),
+                payload: RaftMessage::AppendEntries(request),
+            })
+            .unwrap();
+        match out.as_slice() {
+            [
+                Message {
+                    to,
+                    payload: RaftMessage::AppendEntriesReply(reply),
+                    ..
+                },
+            ] if *to == id(2) => *reply,
+            other => panic!("expected one reply to n2, got {other:?}"),
+        }
+    }
+
+    fn terms(raft: &Raft<MemStorage>) -> Vec<u64> {
+        raft.log().unwrap().iter().map(|e| e.term.get()).collect()
+    }
+
+    #[test]
+    fn a_stale_leader_is_rejected_and_learns_the_newer_term() {
+        let mut raft = node(3, &[1], 2);
+        let reply = append(&mut raft, 2, (1, 1), vec![entry(2, 2)], 0);
+        assert!(!reply.success);
+        assert_eq!(reply.term, Term::new(3));
+        assert_eq!(terms(&raft), [1]);
+        assert_eq!(raft.leader(), None);
+    }
+
+    #[test]
+    fn a_missing_previous_entry_is_rejected_with_the_next_free_index() {
+        let mut raft = node(1, &[1], 2);
+        let reply = append(&mut raft, 1, (3, 1), vec![entry(4, 1)], 0);
+        assert!(!reply.success);
+        assert_eq!(reply.conflict_index, LogIndex::new(2));
+        assert_eq!(terms(&raft), [1]);
+    }
+
+    #[test]
+    fn a_mismatched_previous_term_skips_back_over_the_whole_term() {
+        let mut raft = node(3, &[1, 2, 2, 2], 2);
+        let reply = append(&mut raft, 3, (4, 3), vec![entry(5, 3)], 0);
+        assert!(!reply.success);
+        assert_eq!(reply.conflict_index, LogIndex::new(2));
+        assert_eq!(terms(&raft), [1, 2, 2, 2], "nothing changes on reject");
+    }
+
+    #[test]
+    fn only_the_conflicting_suffix_is_replaced() {
+        let mut raft = node(3, &[1, 1, 2, 2], 2);
+        let reply = append(&mut raft, 3, (1, 1), vec![entry(2, 1), entry(3, 3)], 0);
+        assert!(reply.success);
+        assert_eq!(reply.match_index, LogIndex::new(3));
+        assert_eq!(terms(&raft), [1, 1, 3]);
+        assert_eq!(raft.log().unwrap()[1], entry(2, 1), "matching entry kept");
+    }
+
+    #[test]
+    fn a_late_duplicate_does_not_erase_newer_entries() {
+        let mut raft = node(1, &[1, 1, 1], 2);
+        let reply = append(&mut raft, 1, (0, 0), vec![entry(1, 1)], 0);
+        assert!(reply.success);
+        assert_eq!(reply.match_index, LogIndex::new(1));
+        assert_eq!(terms(&raft), [1, 1, 1]);
+    }
+
+    #[test]
+    fn follower_commit_is_capped_by_the_last_new_entry_and_never_drops() {
+        let mut raft = node(1, &[], 2);
+        append(&mut raft, 1, (0, 0), vec![entry(1, 1), entry(2, 1)], 9);
+        assert_eq!(raft.commit_index(), LogIndex::new(2));
+        assert_eq!(raft.applied(), &[entry(1, 1), entry(2, 1)]);
+        append(&mut raft, 1, (1, 1), vec![], 1);
+        assert_eq!(raft.commit_index(), LogIndex::new(2));
+
+        let mut raft = node(1, &[], 2);
+        append(&mut raft, 1, (0, 0), vec![entry(1, 1), entry(2, 1)], 1);
+        assert_eq!(raft.commit_index(), LogIndex::new(1));
+        assert_eq!(raft.last_applied(), LogIndex::new(1));
+    }
+
+    #[test]
+    fn a_valid_append_turns_a_candidate_into_a_follower_and_resets_its_timer() {
+        let mut raft = node(1, &[], 2);
+        raft.set_timeout(1);
+        assert_eq!(raft.tick().unwrap().len(), 2, "campaign asks both peers");
+        assert_eq!((raft.role(), raft.term()), (Role::Candidate, Term::new(2)));
+        assert!(append(&mut raft, 2, (0, 0), vec![], 0).success);
+        assert_eq!(raft.role(), Role::Follower);
+        assert_eq!(raft.leader(), Some(id(2)));
+        assert_eq!(raft.term(), Term::new(2));
+        for _ in 1..TIMEOUT_MIN {
+            assert!(raft.tick().unwrap().is_empty());
+        }
+        assert_eq!(raft.role(), Role::Follower);
+    }
+
+    #[test]
+    fn a_newer_leader_term_is_adopted() {
+        let mut raft = node(1, &[1], 2);
+        let reply = append(&mut raft, 5, (1, 1), vec![entry(2, 5)], 0);
+        assert!(reply.success);
+        assert_eq!((reply.term, raft.term()), (Term::new(5), Term::new(5)));
+        assert_eq!(terms(&raft), [1, 5]);
+    }
+
+    /// Campaign and collect votes from every peer until node 1 leads.
+    fn leader(term: u64, terms: &[u64], peers: u64) -> (Raft<MemStorage>, Outbox) {
+        let mut raft = node(term, terms, peers);
+        raft.set_timeout(1);
+        let mut out = raft.tick().unwrap();
+        for peer in 2..=peers + 1 {
+            if raft.role() == Role::Leader {
+                break;
+            }
+            let reply = RequestVoteReply {
+                term: raft.term(),
+                granted: true,
+            };
+            out = raft
+                .handle(Message {
+                    from: id(peer),
+                    to: id(1),
+                    payload: RaftMessage::RequestVoteReply(reply),
+                })
+                .unwrap();
+        }
+        assert_eq!(raft.role(), Role::Leader);
+        (raft, out)
+    }
+
+    fn reply(raft: &mut Raft<MemStorage>, from: u64, success: bool, index: u64) -> Outbox {
+        let reply = AppendEntriesReply {
+            term: raft.term(),
+            success,
+            match_index: LogIndex::new(if success { index } else { 0 }),
+            conflict_index: LogIndex::new(if success { index + 1 } else { index }),
+        };
+        raft.handle(Message {
+            from: id(from),
+            to: id(1),
+            payload: RaftMessage::AppendEntriesReply(reply),
+        })
+        .unwrap()
+    }
+
+    fn appends(out: &Outbox) -> Vec<(NodeId, &AppendEntries)> {
+        out.iter()
+            .map(|m| match &m.payload {
+                RaftMessage::AppendEntries(request) => (m.to, request),
+                other => panic!("expected AppendEntries, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_new_leader_appends_a_noop_and_sends_it_to_every_peer() {
+        let (raft, out) = leader(1, &[1], 2);
+        let log = raft.log().unwrap();
+        assert_eq!(
+            log[1],
+            Entry::new(LogIndex::new(2), Term::new(2), Command::Noop)
+        );
+        let sent = appends(&out);
+        assert_eq!(sent.len(), 2);
+        for (_, request) in sent {
+            assert_eq!(request.prev_log_index, LogIndex::new(1));
+            assert_eq!(request.prev_log_term, Term::new(1));
+            assert_eq!(request.entries, &log[1..]);
+        }
+        assert_eq!(raft.next_index(id(2)), Some(LogIndex::new(2)));
+        assert_eq!(raft.match_index(id(2)), Some(LogIndex::ZERO));
+    }
+
+    #[test]
+    fn a_leader_heartbeats_every_interval() {
+        let (mut raft, _) = leader(1, &[], 2);
+        for _ in 1..HEARTBEAT_INTERVAL {
+            assert!(raft.tick().unwrap().is_empty());
+        }
+        let out = raft.tick().unwrap();
+        let targets: Vec<NodeId> = appends(&out).iter().map(|(to, _)| *to).collect();
+        assert_eq!(targets, [id(2), id(3)]);
+        for _ in 0..TIMEOUT_MAX * 5 {
+            raft.tick().unwrap();
+        }
+        assert_eq!(raft.role(), Role::Leader, "leaders never time out");
+    }
+
+    #[test]
+    fn followers_refuse_proposals_and_point_to_the_leader() {
+        let mut raft = node(1, &[], 2);
+        assert_eq!(
+            raft.propose(Command::Noop).unwrap_err(),
+            ProposeError::NotLeader { leader: None }
+        );
+        append(&mut raft, 1, (0, 0), vec![], 0);
+        assert_eq!(
+            raft.propose(Command::Noop).unwrap_err(),
+            ProposeError::NotLeader {
+                leader: Some(id(2))
+            }
+        );
+    }
+
+    #[test]
+    fn a_rejection_moves_next_index_back_to_the_hint() {
+        let (mut raft, _) = leader(2, &[1, 1, 2], 2);
+        assert_eq!(raft.next_index(id(2)), Some(LogIndex::new(4)));
+        let out = reply(&mut raft, 2, false, 2);
+        assert_eq!(raft.next_index(id(2)), Some(LogIndex::new(2)));
+        let sent = appends(&out);
+        assert_eq!(sent[0].1.prev_log_index, LogIndex::new(1));
+        assert_eq!(sent[0].1.entries.len(), 3);
+    }
+
+    #[test]
+    fn late_replies_never_lower_match_index() {
+        let (mut raft, _) = leader(1, &[1, 1], 2);
+        reply(&mut raft, 2, true, 3);
+        reply(&mut raft, 2, true, 1);
+        assert_eq!(raft.match_index(id(2)), Some(LogIndex::new(3)));
+        reply(&mut raft, 2, false, 1);
+        assert_eq!(raft.next_index(id(2)), Some(LogIndex::new(4)));
+    }
+
+    #[test]
+    fn a_proposal_commits_once_a_majority_stores_it() {
+        let (mut raft, _) = leader(1, &[], 4);
+        let proposal = raft.propose(entry(0, 0).command).unwrap();
+        assert_eq!(proposal.index, LogIndex::new(2));
+        assert_eq!(proposal.messages.len(), 4);
+        reply(&mut raft, 2, true, 2);
+        assert_eq!(
+            raft.commit_index(),
+            LogIndex::ZERO,
+            "2 of 5 is not a majority"
+        );
+        reply(&mut raft, 3, true, 2);
+        assert_eq!(raft.commit_index(), LogIndex::new(2));
+        let applied: Vec<u64> = raft.applied().iter().map(|e| e.index.get()).collect();
+        assert_eq!(applied, [1, 2], "applied in log order");
+    }
+
+    #[test]
+    fn a_leader_never_commits_an_older_term_entry_by_counting_replicas() {
+        // Raft paper Figure 8: index 2 is from term 2 and the leader is in
+        // term 4. Even with index 2 on every node it must stay uncommitted
+        // until the leader's own no-op at index 3 reaches a majority.
+        let (mut raft, _) = leader(3, &[1, 2], 4);
+        assert_eq!(raft.term(), Term::new(4));
+        for peer in 2..=5 {
+            reply(&mut raft, peer, true, 2);
+        }
+        assert_eq!(raft.commit_index(), LogIndex::ZERO);
+        reply(&mut raft, 2, true, 3);
+        assert_eq!(raft.commit_index(), LogIndex::ZERO);
+        reply(&mut raft, 3, true, 3);
+        assert_eq!(raft.commit_index(), LogIndex::new(3));
+        assert_eq!(raft.last_applied(), LogIndex::new(3));
+    }
+
+    #[test]
+    fn a_higher_term_reply_makes_the_leader_step_down() {
+        let (mut raft, _) = leader(1, &[], 2);
+        let reply = AppendEntriesReply {
+            term: Term::new(9),
+            success: false,
+            match_index: LogIndex::ZERO,
+            conflict_index: LogIndex::ZERO,
+        };
+        let out = raft
+            .handle(Message {
+                from: id(2),
+                to: id(1),
+                payload: RaftMessage::AppendEntriesReply(reply),
+            })
+            .unwrap();
+        assert!(out.is_empty());
+        assert_eq!((raft.role(), raft.term()), (Role::Follower, Term::new(9)));
+        assert_eq!(raft.leader(), None);
+    }
+
+    #[test]
+    fn a_single_node_commits_its_own_proposals() {
+        let (mut raft, _) = leader(0, &[], 0);
+        let proposal = raft.propose(Command::Noop).unwrap();
+        assert!(proposal.messages.is_empty());
+        assert_eq!(raft.commit_index(), proposal.index);
+    }
+}

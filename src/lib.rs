@@ -4,12 +4,17 @@
 //! - [`log`] has log entries and the commands they carry.
 //! - [`storage`] has the trait a node saves everything through, plus an
 //!   in-memory backend.
+//! - [`consensus`] has roles and term changes.
+//! - [`election`] has RequestVote and an election-only cluster.
+//! - [`raft`] has the full node with log replication and its cluster.
+//! - [`sim_network`] is the seeded in-process network the tests run on.
 //!
 //! See `DESIGN.md`, `ROADMAP.md` and `BACKLOG.md` for the plan.
 
 pub mod consensus;
 pub mod election;
 pub mod log;
+pub mod raft;
 pub mod sim_network;
 pub mod storage;
 pub mod types;
