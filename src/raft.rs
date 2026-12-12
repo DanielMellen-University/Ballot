@@ -22,8 +22,8 @@ use crate::election::{
     RequestVote, RequestVoteReply, TIMEOUT_MAX, TIMEOUT_MIN, log_up_to_date, majority,
 };
 use crate::log::{Command, Entry};
-use crate::sim_network::Message;
-use crate::storage::{Storage, StorageError};
+use crate::sim_network::{Message, SimNetwork};
+use crate::storage::{MemStorage, Storage, StorageError};
 use crate::types::{LogIndex, NodeId, Term};
 
 /// Ticks between leader heartbeats. Well under [`TIMEOUT_MIN`] so a
@@ -598,6 +598,154 @@ impl<S: Storage> Raft<S> {
             .entries(next, self.commit_index.next())?;
         self.applied.extend(entries);
         Ok(())
+    }
+}
+
+/// A whole cluster of Raft nodes on the simulated network, for tests.
+/// One [`RaftCluster::tick`] ticks every live node, then delivers every
+/// ready message (and the replies it causes) before simulated time moves.
+pub struct RaftCluster {
+    nodes: Vec<Raft<MemStorage>>,
+    down: BTreeSet<NodeId>,
+    net: SimNetwork<RaftMessage>,
+    seed: u64,
+}
+
+impl RaftCluster {
+    /// Nodes `1..=size`, each seeded from `seed` and its own id.
+    pub fn new(size: usize, seed: u64) -> Self {
+        let ids: Vec<NodeId> = (1..=size as u64).map(NodeId::new).collect();
+        let nodes = ids
+            .iter()
+            .map(|&id| {
+                let peers = ids.iter().copied().filter(|&p| p != id).collect();
+                let node = Node::open(id, MemStorage::default()).expect("fresh storage");
+                Raft::new(node, peers, seed)
+            })
+            .collect();
+        Self {
+            nodes,
+            down: BTreeSet::new(),
+            net: SimNetwork::new(seed),
+            seed,
+        }
+    }
+
+    /// Every node, crashed ones included.
+    pub fn nodes(&self) -> &[Raft<MemStorage>] {
+        &self.nodes
+    }
+
+    pub fn node(&self, id: NodeId) -> Option<&Raft<MemStorage>> {
+        self.nodes.iter().find(|n| n.id() == id)
+    }
+
+    pub fn node_mut(&mut self, id: NodeId) -> Option<&mut Raft<MemStorage>> {
+        self.nodes.iter_mut().find(|n| n.id() == id)
+    }
+
+    /// Configure drops, delay, reorder or partitions on the network.
+    pub fn net_mut(&mut self) -> &mut SimNetwork<RaftMessage> {
+        &mut self.net
+    }
+
+    pub fn is_down(&self, id: NodeId) -> bool {
+        self.down.contains(&id)
+    }
+
+    /// Live nodes that believe they lead, with their terms.
+    pub fn leaders(&self) -> Vec<(NodeId, Term)> {
+        self.nodes
+            .iter()
+            .filter(|n| n.role() == Role::Leader && !self.is_down(n.id()))
+            .map(|n| (n.id(), n.term()))
+            .collect()
+    }
+
+    /// The live leader with the highest term. A partitioned old leader can
+    /// still think it leads, but a newer term always wins.
+    pub fn leader(&self) -> Option<NodeId> {
+        self.leaders()
+            .into_iter()
+            .max_by_key(|&(_, term)| term)
+            .map(|(id, _)| id)
+    }
+
+    /// Propose on the current leader.
+    pub fn propose(&mut self, command: Command) -> Result<LogIndex, ProposeError> {
+        let leader = self
+            .leader()
+            .ok_or(ProposeError::NotLeader { leader: None })?;
+        self.propose_to(leader, command)
+    }
+
+    /// Propose on one node, leader or not.
+    pub fn propose_to(&mut self, id: NodeId, command: Command) -> Result<LogIndex, ProposeError> {
+        let node = self
+            .node_mut(id)
+            .ok_or(ProposeError::NotLeader { leader: None })?;
+        let proposal = node.propose(command)?;
+        for message in proposal.messages {
+            self.net.send(message.from, message.to, message.payload);
+        }
+        Ok(proposal.index)
+    }
+
+    /// Stop a node. It stops ticking and every message to it is lost.
+    pub fn crash(&mut self, id: NodeId) {
+        self.down.insert(id);
+    }
+
+    /// Bring a crashed node back from its storage. Term, vote and log
+    /// survive; role, commit index and applied entries start over.
+    pub fn restart(&mut self, id: NodeId) {
+        if !self.down.remove(&id) {
+            return;
+        }
+        let Some(position) = self.nodes.iter().position(|n| n.id() == id) else {
+            return;
+        };
+        let old = self.nodes.remove(position);
+        let peers = old.peers().to_vec();
+        let node = Node::open(id, old.into_storage()).expect("memory storage");
+        let seed = self.seed ^ self.net.now();
+        self.nodes.insert(position, Raft::new(node, peers, seed));
+    }
+
+    pub fn tick(&mut self) {
+        let mut outgoing = Vec::new();
+        for node in &mut self.nodes {
+            if !self.down.contains(&node.id()) {
+                outgoing.extend(node.tick().expect("memory storage"));
+            }
+        }
+        for message in outgoing {
+            self.net.send(message.from, message.to, message.payload);
+        }
+        while let Some(message) = self.net.pop_ready() {
+            if self.down.contains(&message.to) {
+                continue;
+            }
+            let Some(node) = self.nodes.iter_mut().find(|n| n.id() == message.to) else {
+                continue;
+            };
+            for reply in node.handle(message).expect("memory storage") {
+                self.net.send(reply.from, reply.to, reply.payload);
+            }
+        }
+        self.net.advance(1);
+    }
+
+    /// Tick until some live node leads or `max_ticks` pass.
+    pub fn run_until_leader(&mut self, max_ticks: u64) -> Option<(NodeId, Term)> {
+        for _ in 0..max_ticks {
+            if let Some(id) = self.leader() {
+                return self.node(id).map(|n| (id, n.term()));
+            }
+            self.tick();
+        }
+        self.leader()
+            .and_then(|id| self.node(id).map(|n| (id, n.term())))
     }
 }
 
