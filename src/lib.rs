@@ -10,6 +10,7 @@
 pub mod consensus;
 pub mod election;
 pub mod log;
+pub mod raft;
 pub mod sim_network;
 pub mod storage;
 pub mod types;
