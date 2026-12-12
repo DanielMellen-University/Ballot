@@ -171,3 +171,16 @@ fn minority_partition_cannot_elect_and_healing_restores_one_leader() {
     }
     panic!("cluster did not settle on one leader after healing");
 }
+
+#[test]
+fn election_survives_drops_delay_and_reorder_across_seeds() {
+    for seed in 0u64..100 {
+        let mut cluster = Cluster::new(5, seed.wrapping_mul(31).wrapping_add(7));
+        assert!(cluster.net_mut().set_drop_per_thousand(200));
+        assert!(cluster.net_mut().set_delay_range(0, 4));
+        cluster.net_mut().set_reorder_same_tick(true);
+        let (_, term) = elect(&mut cluster, 2000);
+        assert!(term >= Term::new(1), "seed {seed}");
+        assert_eq!(cluster.leaders().len(), 1, "seed {seed}");
+    }
+}
