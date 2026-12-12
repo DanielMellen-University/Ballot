@@ -49,6 +49,9 @@ impl Storage for MemStorage {
     }
 
     fn term_at(&self, index: LogIndex) -> Result<Term> {
+        if index == LogIndex::ZERO {
+            return Ok(Term::ZERO);
+        }
         if index < self.offset {
             return Err(StorageError::Compacted { index });
         }
