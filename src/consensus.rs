@@ -126,6 +126,12 @@ impl<S: Storage> Node<S> {
         })
     }
 
+    /// Return to follower in the current term, for a candidate that hears
+    /// from this term's leader. The saved term and vote do not change.
+    pub fn step_down(&mut self) {
+        self.role = Role::Follower;
+    }
+
     /// Index and term of the last log entry, for RequestVote freshness.
     pub fn last_log(&self) -> Result<(LogIndex, Term), StorageError> {
         let index = self.store.last_index()?;
@@ -146,6 +152,17 @@ impl<S: Storage> Node<S> {
         self.store.save_hard_state(state)?;
         self.hard_state = state;
         Ok(())
+    }
+
+    /// Read access to the storage backend, for log reads.
+    pub fn storage(&self) -> &S {
+        &self.store
+    }
+
+    /// Write access to the storage backend, for appending and truncating
+    /// the log. Term and vote changes go through the methods above.
+    pub fn storage_mut(&mut self) -> &mut S {
+        &mut self.store
     }
 
     /// Give back the storage backend, for example to simulate reopening a node.
@@ -268,6 +285,16 @@ mod tests {
             (reopened.term(), reopened.voted_for()),
             (Term::new(7), None)
         );
+    }
+
+    #[test]
+    fn a_candidate_steps_down_without_changing_term_or_vote() {
+        let mut node = Node::open(id(1), MemStorage::default()).unwrap();
+        let term = node.start_campaign().unwrap();
+        node.step_down();
+        assert_eq!(node.role(), Role::Follower);
+        assert_eq!((node.term(), node.voted_for()), (term, Some(id(1))));
+        assert!(!node.confirm_campaign(term));
     }
 
     #[test]
