@@ -25,7 +25,7 @@ fn elect(cluster: &mut Cluster, max_ticks: u64) -> (NodeId, Term) {
 
 #[test]
 fn three_node_clusters_elect_exactly_one_leader_across_seeds() {
-    for seed in 0..200 {
+    for seed in 0u64..200 {
         let mut cluster = Cluster::new(3, seed);
         let (leader, term) = elect(&mut cluster, 500);
         assert!(term >= Term::new(1), "seed {seed}");
@@ -38,4 +38,21 @@ fn three_node_clusters_elect_exactly_one_leader_across_seeds() {
         assert_eq!(leaders[0].id(), leader, "seed {seed}");
         assert_eq!(leaders[0].leader(), Some(leader), "seed {seed}");
     }
+}
+
+#[test]
+fn five_node_clusters_elect_exactly_one_leader_across_seeds() {
+    for seed in 0u64..200 {
+        let mut cluster = Cluster::new(5, seed.wrapping_mul(0x2545));
+        let (_, term) = elect(&mut cluster, 500);
+        assert!(term >= Term::new(1), "seed {seed}");
+        assert_eq!(cluster.leaders().len(), 1, "seed {seed}");
+    }
+}
+
+#[test]
+fn single_node_cluster_elects_itself() {
+    let mut cluster = Cluster::new(1, 7);
+    let (leader, _) = elect(&mut cluster, 100);
+    assert_eq!(leader, NodeId::new(1));
 }
