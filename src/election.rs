@@ -53,8 +53,8 @@ pub fn majority(cluster_size: usize) -> usize {
 use std::collections::BTreeSet;
 
 use crate::consensus::{Node, Role, TermObservation};
-use crate::sim_network::Message;
-use crate::storage::Storage;
+use crate::sim_network::{Message, SimNetwork};
+use crate::storage::{MemStorage, Storage};
 
 /// Election timeout bounds in ticks. The randomized span is what breaks
 /// split votes: nodes re-roll on every campaign and every granted vote.
@@ -247,6 +247,85 @@ impl<S: Storage> Elector<S> {
             let term = self.term();
             self.become_leader(term);
         }
+    }
+}
+
+/// A whole cluster of electors wired through the simulated network.
+/// One [`Cluster::tick`] ticks every node, then delivers every ready
+/// message (and replies to it) before simulated time advances.
+pub struct Cluster {
+    electors: Vec<Elector<MemStorage>>,
+    net: SimNetwork<ElectionMessage>,
+}
+
+impl Cluster {
+    /// Nodes `1..=size`, each seeded from `seed` and its own id.
+    pub fn new(size: usize, seed: u64) -> Self {
+        let ids: Vec<NodeId> = (1..=size as u64).map(NodeId::new).collect();
+        let electors = ids
+            .iter()
+            .map(|&id| {
+                let peers = ids.iter().copied().filter(|&p| p != id).collect();
+                let node = Node::open(id, MemStorage::default()).expect("fresh storage");
+                Elector::new(node, peers, seed)
+            })
+            .collect();
+        Self {
+            electors,
+            net: SimNetwork::new(seed),
+        }
+    }
+
+    pub fn electors(&self) -> &[Elector<MemStorage>] {
+        &self.electors
+    }
+
+    pub fn elector_mut(&mut self, id: NodeId) -> Option<&mut Elector<MemStorage>> {
+        self.electors.iter_mut().find(|e| e.id() == id)
+    }
+
+    /// Configure drops, delay, reorder or partitions on the network.
+    pub fn net_mut(&mut self) -> &mut SimNetwork<ElectionMessage> {
+        &mut self.net
+    }
+
+    /// Every node currently believing it leads, with its term.
+    pub fn leaders(&self) -> Vec<(NodeId, Term)> {
+        self.electors
+            .iter()
+            .filter(|e| e.role() == Role::Leader)
+            .map(|e| (e.id(), e.term()))
+            .collect()
+    }
+
+    pub fn tick(&mut self) {
+        let mut outgoing = Vec::new();
+        for elector in &mut self.electors {
+            outgoing.extend(elector.tick());
+        }
+        for message in outgoing {
+            self.net.send(message.from, message.to, message.payload);
+        }
+        while let Some(message) = self.net.pop_ready() {
+            if let Some(elector) = self.elector_mut(message.to) {
+                for reply in elector.handle(message) {
+                    self.net.send(reply.from, reply.to, reply.payload);
+                }
+            }
+        }
+        self.net.advance(1);
+    }
+
+    /// Tick until some node leads or `max_ticks` pass. Returns the
+    /// leader and term, if one emerged.
+    pub fn run_until_leader(&mut self, max_ticks: u64) -> Option<(NodeId, Term)> {
+        for _ in 0..max_ticks {
+            if let Some(&leader) = self.leaders().first() {
+                return Some(leader);
+            }
+            self.tick();
+        }
+        self.leaders().first().copied()
     }
 }
 
