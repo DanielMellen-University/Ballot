@@ -24,7 +24,9 @@ use crate::election::{
 };
 use crate::log::{Command, Entry};
 use crate::sim_network::{Message, SimNetwork};
-use crate::storage::{DiskStorage, Durability, MemStorage, Reopen, Storage, StorageError};
+use crate::storage::{
+    DiskStorage, Durability, MemStorage, Reopen, Snapshot, Storage, StorageError,
+};
 use crate::types::{LogIndex, NodeId, Term};
 
 /// Ticks between leader heartbeats. Well under [`TIMEOUT_MIN`] so a
@@ -96,6 +98,59 @@ impl From<StorageError> for ProposeError {
     }
 }
 
+/// Why a snapshot could not replace the start of a node's log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompactError {
+    /// The node already has a snapshot that reaches this far.
+    Stale {
+        have: LogIndex,
+        got: LogIndex,
+    },
+    /// The snapshot covers entries the node has not applied yet.
+    NotApplied {
+        index: LogIndex,
+        last_applied: LogIndex,
+    },
+    /// The snapshot's last term is not the term of that entry in the log.
+    TermMismatch {
+        index: LogIndex,
+        log: Term,
+        snapshot: Term,
+    },
+    Storage(StorageError),
+}
+
+impl fmt::Display for CompactError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stale { have, got } => {
+                write!(f, "snapshot at {got} is not past the one at {have}")
+            }
+            Self::NotApplied {
+                index,
+                last_applied,
+            } => write!(f, "snapshot at {index} is past last applied {last_applied}"),
+            Self::TermMismatch {
+                index,
+                log,
+                snapshot,
+            } => write!(
+                f,
+                "snapshot says entry {index} has term {snapshot}, log says {log}"
+            ),
+            Self::Storage(err) => write!(f, "could not save snapshot: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for CompactError {}
+
+impl From<StorageError> for CompactError {
+    fn from(err: StorageError) -> Self {
+        Self::Storage(err)
+    }
+}
+
 /// A command the leader appended, and the AppendEntries that carry it.
 #[derive(Debug)]
 pub struct Proposal {
@@ -125,7 +180,10 @@ pub struct Raft<S: Storage> {
     votes: BTreeSet<NodeId>,
     leader: Option<NodeId>,
     commit_index: LogIndex,
-    /// Committed entries applied so far, in log order.
+    /// Last index the snapshot covers. Everything up to here is committed
+    /// and applied.
+    snapshot_index: LogIndex,
+    /// Committed entries applied since the snapshot, in log order.
     applied: Vec<Entry>,
     heartbeat_elapsed: u64,
     /// Leader only: progress per peer.
@@ -133,9 +191,15 @@ pub struct Raft<S: Storage> {
 }
 
 impl<S: Storage> Raft<S> {
-    /// Wrap a node that loaded its term, vote and log from storage. The
-    /// commit index starts at zero and is relearned from the leader.
-    pub fn new(node: Node<S>, peers: Vec<NodeId>, seed: u64) -> Self {
+    /// Wrap a node that loaded its term, vote, snapshot and log from
+    /// storage. Everything the snapshot covers counts as committed and
+    /// applied. The commit index past it is relearned from the leader.
+    pub fn new(node: Node<S>, peers: Vec<NodeId>, seed: u64) -> Result<Self, StorageError> {
+        let snapshot_index = node
+            .storage()
+            .first_index()?
+            .prev()
+            .expect("the first index is at least 1");
         let rng = seed ^ node.id().get().wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut raft = Self {
             node,
@@ -145,13 +209,14 @@ impl<S: Storage> Raft<S> {
             timeout: TIMEOUT_MIN,
             votes: BTreeSet::new(),
             leader: None,
-            commit_index: LogIndex::ZERO,
+            commit_index: snapshot_index,
+            snapshot_index,
             applied: Vec::new(),
             heartbeat_elapsed: 0,
             progress: BTreeMap::new(),
         };
         raft.reroll_timeout();
-        raft
+        Ok(raft)
     }
 
     pub fn id(&self) -> NodeId {
@@ -185,14 +250,71 @@ impl<S: Storage> Raft<S> {
         self.commit_index
     }
 
-    /// Entries applied so far, in log order. Always the committed prefix.
+    /// Entries applied since the snapshot, in log order. With no snapshot
+    /// this is the whole committed prefix from index 1.
     pub fn applied(&self) -> &[Entry] {
         &self.applied
     }
 
     /// Index of the last applied entry.
     pub fn last_applied(&self) -> LogIndex {
-        LogIndex::new(self.applied.len() as u64)
+        LogIndex::new(self.snapshot_index.get() + self.applied.len() as u64)
+    }
+
+    /// The applied entry at `index`, unless a snapshot has folded it away.
+    pub fn applied_entry(&self, index: LogIndex) -> Option<&Entry> {
+        let offset = index.get().checked_sub(self.snapshot_index.get() + 1)?;
+        self.applied.get(usize::try_from(offset).ok()?)
+    }
+
+    /// Last index the node's snapshot covers, or zero without one.
+    pub fn snapshot_index(&self) -> LogIndex {
+        self.snapshot_index
+    }
+
+    /// The node's latest snapshot, if it has one.
+    pub fn snapshot(&self) -> Result<Option<Snapshot>, StorageError> {
+        self.node.storage().snapshot()
+    }
+
+    /// Term of the entry at `index`, which must be in the log or be the
+    /// last index the snapshot covers.
+    pub fn term_at(&self, index: LogIndex) -> Result<Term, StorageError> {
+        self.node.storage().term_at(index)
+    }
+
+    /// Saves `snapshot` as the node's state up to its last index and drops
+    /// the log entries it covers. Only applied entries can be folded in,
+    /// and the snapshot's term must match the log, so a snapshot always
+    /// holds committed state.
+    pub fn compact(&mut self, snapshot: Snapshot) -> Result<(), CompactError> {
+        let meta = snapshot.meta;
+        if meta.last_index <= self.snapshot_index {
+            return Err(CompactError::Stale {
+                have: self.snapshot_index,
+                got: meta.last_index,
+            });
+        }
+        let last_applied = self.last_applied();
+        if meta.last_index > last_applied {
+            return Err(CompactError::NotApplied {
+                index: meta.last_index,
+                last_applied,
+            });
+        }
+        let log = self.node.storage().term_at(meta.last_index)?;
+        if log != meta.last_term {
+            return Err(CompactError::TermMismatch {
+                index: meta.last_index,
+                log,
+                snapshot: meta.last_term,
+            });
+        }
+        self.node.storage_mut().save_snapshot(snapshot)?;
+        let folded = meta.last_index.get() - self.snapshot_index.get();
+        self.applied.drain(..folded as usize);
+        self.snapshot_index = meta.last_index;
+        Ok(())
     }
 
     /// Leader only: highest index known to match on `peer`.
@@ -659,7 +781,7 @@ impl<S: Reopen> RaftCluster<S> {
             .zip(stores)
             .map(|(&id, store)| {
                 let peers = ids.iter().copied().filter(|&p| p != id).collect();
-                Ok(Raft::new(Node::open(id, store)?, peers, seed))
+                Raft::new(Node::open(id, store)?, peers, seed)
             })
             .collect::<Result<_, StorageError>>()?;
         Ok(Self {
@@ -735,10 +857,10 @@ impl<S: Reopen> RaftCluster<S> {
         self.down.insert(id);
     }
 
-    /// Bring a crashed node back from its storage. Term, vote and log
-    /// survive; role, commit index and applied entries start over and are
-    /// relearned from the leader. On disk the store is closed and opened
-    /// again from its directory.
+    /// Bring a crashed node back from its storage. Term, vote, snapshot
+    /// and log survive. The commit index restarts at the snapshot, and the
+    /// rest is relearned from the leader. On disk the store is closed and
+    /// opened again from its directory.
     pub fn restart(&mut self, id: NodeId) {
         if !self.down.remove(&id) {
             return;
@@ -751,7 +873,8 @@ impl<S: Reopen> RaftCluster<S> {
         let store = old.into_storage().reopen().expect("reopen storage");
         let node = Node::open(id, store).expect("load term and vote");
         let seed = self.seed ^ self.net.now();
-        self.nodes.insert(position, Raft::new(node, peers, seed));
+        let raft = Raft::new(node, peers, seed).expect("load snapshot");
+        self.nodes.insert(position, raft);
     }
 
     pub fn tick(&mut self) {
@@ -823,7 +946,7 @@ mod tests {
             })
             .unwrap();
         let peers = (2..=peers + 1).map(id).collect();
-        Raft::new(Node::open(id(1), store).unwrap(), peers, 5)
+        Raft::new(Node::open(id(1), store).unwrap(), peers, 5).unwrap()
     }
 
     fn append(
@@ -1134,5 +1257,90 @@ mod tests {
         let proposal = raft.propose(Command::Noop).unwrap();
         assert!(proposal.messages.is_empty());
         assert_eq!(raft.commit_index(), proposal.index);
+    }
+
+    fn snapshot_at(index: u64, term: u64) -> Snapshot {
+        Snapshot {
+            meta: crate::storage::SnapshotMeta {
+                last_index: LogIndex::new(index),
+                last_term: Term::new(term),
+            },
+            data: format!("state at {index}").into_bytes(),
+        }
+    }
+
+    /// A single node leading term 1 with `n` committed puts after its no-op.
+    fn applied_leader(n: u64) -> Raft<MemStorage> {
+        let (mut raft, _) = leader(0, &[], 0);
+        for i in 0..n {
+            raft.propose(entry(i + 2, 1).command).unwrap();
+        }
+        assert_eq!(raft.last_applied(), LogIndex::new(n + 1));
+        raft
+    }
+
+    #[test]
+    fn compacting_folds_applied_entries_into_the_snapshot() {
+        let mut raft = applied_leader(4);
+        let tail = raft.applied()[3..].to_vec();
+        raft.compact(snapshot_at(3, 1)).unwrap();
+        assert_eq!(raft.snapshot_index(), LogIndex::new(3));
+        assert_eq!(raft.last_applied(), LogIndex::new(5));
+        assert_eq!(raft.applied(), &tail[..]);
+        assert_eq!(raft.applied_entry(LogIndex::new(3)), None);
+        assert_eq!(raft.applied_entry(LogIndex::new(4)), Some(&tail[0]));
+        let log: Vec<u64> = raft.log().unwrap().iter().map(|e| e.index.get()).collect();
+        assert_eq!(log, [4, 5]);
+        assert_eq!(raft.term_at(LogIndex::new(3)).unwrap(), Term::new(1));
+        assert_eq!(raft.snapshot().unwrap(), Some(snapshot_at(3, 1)));
+
+        let index = raft.propose(Command::Noop).unwrap().index;
+        assert_eq!(index, LogIndex::new(6), "indexes go on past the snapshot");
+        assert_eq!(raft.last_applied(), index);
+    }
+
+    #[test]
+    fn compacting_refuses_stale_unapplied_or_mismatched_snapshots() {
+        let mut raft = applied_leader(3);
+        assert_eq!(
+            raft.compact(snapshot_at(5, 1)),
+            Err(CompactError::NotApplied {
+                index: LogIndex::new(5),
+                last_applied: LogIndex::new(4),
+            })
+        );
+        assert_eq!(
+            raft.compact(snapshot_at(2, 7)),
+            Err(CompactError::TermMismatch {
+                index: LogIndex::new(2),
+                log: Term::new(1),
+                snapshot: Term::new(7),
+            })
+        );
+        raft.compact(snapshot_at(4, 1)).unwrap();
+        assert_eq!(
+            raft.compact(snapshot_at(4, 1)),
+            Err(CompactError::Stale {
+                have: LogIndex::new(4),
+                got: LogIndex::new(4),
+            })
+        );
+        assert!(raft.applied().is_empty());
+        assert_eq!(raft.log().unwrap(), []);
+    }
+
+    #[test]
+    fn a_node_opened_from_a_snapshot_counts_it_as_committed() {
+        let raft = applied_leader(4);
+        let mut store = raft.into_storage();
+        store.save_snapshot(snapshot_at(3, 1)).unwrap();
+        let raft = Raft::new(Node::open(id(1), store).unwrap(), vec![id(2)], 9).unwrap();
+        assert_eq!(raft.role(), Role::Follower);
+        assert_eq!(raft.snapshot_index(), LogIndex::new(3));
+        assert_eq!(raft.commit_index(), LogIndex::new(3));
+        assert_eq!(raft.last_applied(), LogIndex::new(3));
+        assert!(raft.applied().is_empty());
+        let log: Vec<u64> = raft.log().unwrap().iter().map(|e| e.index.get()).collect();
+        assert_eq!(log, [4, 5], "the tail after the snapshot stays");
     }
 }
