@@ -365,3 +365,325 @@ fn reads_during_a_minority_partition_see_every_finished_write() {
         );
     }
 }
+
+/// Raft safety rules, checked while the workload runs.
+#[derive(Default)]
+struct RaftChecker {
+    /// First node seen leading each term.
+    leaders: BTreeMap<u64, NodeId>,
+    /// Longest committed prefix seen so far.
+    committed: Vec<ballot::log::Entry>,
+}
+
+impl RaftChecker {
+    fn check(&mut self, cluster: &KvCluster, full: bool) {
+        let raft = cluster.raft();
+        for node in raft.nodes() {
+            // A committed entry never changes, and all nodes agree on it.
+            let applied = node.applied();
+            let common = applied.len().min(self.committed.len());
+            assert_eq!(
+                applied[..common],
+                self.committed[..common],
+                "{} changed a committed entry",
+                node.id()
+            );
+            if applied.len() > self.committed.len() {
+                self.committed = applied.to_vec();
+            }
+            if !cluster.is_down(node.id()) {
+                let store = cluster.store(node.id()).unwrap();
+                assert_eq!(store.last_applied(), node.last_applied(), "store keeps up");
+                if node.role() == Role::Leader {
+                    let first = *self.leaders.entry(node.term().get()).or_insert(node.id());
+                    assert_eq!(first, node.id(), "two leaders in term {}", node.term());
+                }
+            }
+        }
+        if !full {
+            return;
+        }
+        // Log matching: equal index and term means equal prefixes.
+        let logs: Vec<_> = raft.nodes().iter().map(|n| n.log().unwrap()).collect();
+        for (a, left) in logs.iter().enumerate() {
+            for right in &logs[a + 1..] {
+                let common = left.len().min(right.len());
+                if let Some(k) = (0..common).rev().find(|&k| left[k].term == right[k].term) {
+                    assert_eq!(left[..=k], right[..=k], "logs share a term, not a prefix");
+                }
+            }
+        }
+    }
+}
+
+/// One client request as the client saw it.
+struct Call {
+    id: RequestId,
+    op: ClientOp,
+    invoked: u64,
+    answered: Option<(u64, Option<Vec<u8>>)>,
+}
+
+/// SplitMix64, so every seed replays the same workload.
+fn next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Checks a finished history against the committed log.
+///
+/// Reads and writes all go through the log, so the log order is the
+/// order the store answered in. The history is linearizable with that
+/// order as witness when (1) replaying the log through a plain map with
+/// first-copy-wins dedup gives every answer the client saw, and (2) a call
+/// that finished before another started sits earlier in the log.
+fn check_linearizable(calls: &[Call], log: &[ballot::log::Entry]) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut last_seq: BTreeMap<ClientId, u64> = BTreeMap::new();
+    let mut placed: BTreeMap<RequestId, (usize, Option<Vec<u8>>)> = BTreeMap::new();
+    for (position, entry) in log.iter().enumerate() {
+        let Command::Client { id, op } = &entry.command else {
+            continue;
+        };
+        let seen = last_seq.entry(id.client).or_insert(0);
+        if id.seq <= *seen {
+            continue;
+        }
+        assert_eq!(id.seq, *seen + 1, "{id} skipped a sequence number");
+        *seen = id.seq;
+        let answer = match op {
+            ClientOp::Get { key } => model.get(key).cloned(),
+            ClientOp::Put { key, value } => model.insert(key.clone(), value.clone()),
+            ClientOp::Delete { key } => model.remove(key),
+        };
+        placed.insert(*id, (position, answer));
+    }
+    let mut finished: Vec<(u64, usize)> = Vec::new();
+    for call in calls {
+        let (_, answer) = call.answered.as_ref().expect("every call finishes");
+        let (position, want) = placed
+            .get(&call.id)
+            .unwrap_or_else(|| panic!("{} answered but not committed", call.id));
+        assert_eq!(
+            answer, want,
+            "{} {:?} got the wrong answer",
+            call.id, call.op
+        );
+        finished.push((call.answered.as_ref().unwrap().0, *position));
+    }
+    finished.sort();
+    for call in calls {
+        let position = placed[&call.id].0;
+        let before = finished.partition_point(|&(at, _)| at < call.invoked);
+        if let Some(&(at, earlier)) = finished[..before].iter().max_by_key(|f| f.1) {
+            assert!(
+                earlier < position,
+                "{} started after a call that finished at tick {at} but sits before it",
+                call.id
+            );
+        }
+    }
+    model
+}
+
+fn workload(size: usize, seed: u64) {
+    let ctx = format!("size {size} seed {seed}");
+    let mut cluster = KvCluster::new(size, seed);
+    let ids = cluster.ids();
+    let mut rng = seed ^ 0x6b76;
+    let mut raft = RaftChecker::default();
+    assert!(cluster.net_mut().set_drop_per_thousand(80));
+    assert!(cluster.net_mut().set_delay_range(0, 3));
+    cluster.net_mut().set_reorder_same_tick(true);
+    let mut clients: Vec<KvClient> = (0..4u64)
+        .map(|n| {
+            let order = (0..size).map(|k| ids[(k + n as usize) % size]).collect();
+            client(n + 1, order)
+        })
+        .collect();
+    let mut calls: Vec<Call> = Vec::new();
+    let mut open: Vec<Option<usize>> = vec![None; clients.len()];
+    let keys: [&[u8]; 3] = [b"a", b"b", b"c"];
+
+    let mut run =
+        |cluster: &mut KvCluster, raft: &mut RaftChecker, t: u64, rng: &mut u64, start: bool| {
+            for (c, kv) in clients.iter_mut().enumerate() {
+                if start && open[c].is_none() && next(rng).is_multiple_of(3) {
+                    let key = keys[next(rng) as usize % keys.len()].to_vec();
+                    let op = match next(rng) % 5 {
+                        0 | 1 => ClientOp::Get { key },
+                        2 | 3 => ClientOp::Put {
+                            key,
+                            value: format!("{}-{t}", kv.id()).into_bytes(),
+                        },
+                        _ => ClientOp::Delete { key },
+                    };
+                    let id = kv.begin(op.clone());
+                    open[c] = Some(calls.len());
+                    calls.push(Call {
+                        id,
+                        op,
+                        invoked: t,
+                        answered: None,
+                    });
+                }
+            }
+            for (c, kv) in clients.iter_mut().enumerate() {
+                if let Some(answer) = kv.step(cluster) {
+                    let call = open[c].take().expect("a call was open");
+                    calls[call].answered = Some((t, answer));
+                }
+            }
+            cluster.tick();
+            raft.check(cluster, t.is_multiple_of(10));
+            open.iter().any(Option::is_some)
+        };
+
+    for t in 0..1500u64 {
+        if t % 100 == 0 {
+            cluster.net_mut().set_partition(&ids, &ids, false);
+            for &node in &ids {
+                cluster.restart(node);
+            }
+            let pick = ids[next(&mut rng) as usize % size];
+            match next(&mut rng) % 4 {
+                0 => {}
+                1 => {
+                    let rest: Vec<NodeId> = ids.iter().copied().filter(|&n| n != pick).collect();
+                    cluster.net_mut().set_partition(&[pick], &rest, true);
+                }
+                2 => {
+                    let at = next(&mut rng) as usize % size;
+                    let minority: Vec<NodeId> =
+                        (0..size / 2).map(|k| ids[(at + k) % size]).collect();
+                    let majority: Vec<NodeId> = ids
+                        .iter()
+                        .copied()
+                        .filter(|n| !minority.contains(n))
+                        .collect();
+                    cluster.net_mut().set_partition(&minority, &majority, true);
+                }
+                _ => cluster.crash(pick),
+            }
+        }
+        if t % 100 == 50 && next(&mut rng).is_multiple_of(2) {
+            // Sometimes take down whoever leads right now.
+            if let Some(leader) = cluster.leader() {
+                cluster.crash(leader);
+            }
+        }
+        run(&mut cluster, &mut raft, t, &mut rng, true);
+    }
+
+    // Heal everything and let every open call finish.
+    cluster.net_mut().set_partition(&ids, &ids, false);
+    assert!(cluster.net_mut().set_drop_per_thousand(0));
+    cluster.net_mut().set_delay(0);
+    for &node in &ids {
+        cluster.restart(node);
+    }
+    let mut t = 1500;
+    while run(&mut cluster, &mut raft, t, &mut rng, false) {
+        t += 1;
+        assert!(t < 6000, "{ctx}: calls never finished");
+    }
+    for _ in 0..100 {
+        run(&mut cluster, &mut raft, t, &mut rng, false);
+        t += 1;
+    }
+
+    let answered = calls.iter().filter(|c| c.answered.is_some()).count();
+    assert_eq!(answered, calls.len(), "{ctx}");
+    assert!(calls.len() > 100, "{ctx}: only {} calls ran", calls.len());
+    let leader = cluster.leader().expect("a leader after healing");
+    let log = cluster.raft().node(leader).unwrap().applied().to_vec();
+    let model = check_linearizable(&calls, &log);
+    for node in &ids {
+        let store = cluster.store(*node).unwrap();
+        let pairs: Vec<(Vec<u8>, Vec<u8>)> = store
+            .pairs()
+            .map(|(k, v)| (k.to_vec(), v.to_vec()))
+            .collect();
+        let want: Vec<(Vec<u8>, Vec<u8>)> = model.clone().into_iter().collect();
+        assert_eq!(pairs, want, "{ctx}: {node} matches the reference map");
+    }
+}
+
+#[test]
+fn three_node_workloads_stay_linearizable_under_faults() {
+    for seed in 0..20 {
+        workload(3, seed);
+    }
+}
+
+#[test]
+fn five_node_workloads_stay_linearizable_under_faults() {
+    for seed in 0u64..15 {
+        workload(5, seed.wrapping_mul(0x2545_f491).wrapping_add(7));
+    }
+}
+
+#[test]
+fn the_checker_catches_a_stale_read() {
+    let id = |seq| RequestId {
+        client: ClientId::new(1),
+        seq,
+    };
+    let entry = |index: u64, seq, op| {
+        ballot::log::Entry::new(
+            ballot::types::LogIndex::new(index),
+            ballot::types::Term::new(1),
+            Command::Client { id: id(seq), op },
+        )
+    };
+    let put = ClientOp::Put {
+        key: b"k".to_vec(),
+        value: b"v".to_vec(),
+    };
+    let get = ClientOp::Get { key: b"k".to_vec() };
+    let log = [entry(1, 1, put.clone()), entry(2, 2, get.clone())];
+    let calls = |read: Option<Vec<u8>>| {
+        vec![
+            Call {
+                id: id(1),
+                op: put.clone(),
+                invoked: 0,
+                answered: Some((5, None)),
+            },
+            Call {
+                id: id(2),
+                op: get.clone(),
+                invoked: 6,
+                answered: Some((9, read)),
+            },
+        ]
+    };
+    check_linearizable(&calls(some("v")), &log);
+    let stale = std::panic::catch_unwind(|| check_linearizable(&calls(None), &log));
+    assert!(stale.is_err(), "a read that misses a finished write fails");
+
+    // Answers that match the log are still wrong if the log order breaks
+    // real time: here the read sits before a write that finished first.
+    let reader = RequestId {
+        client: ClientId::new(2),
+        seq: 1,
+    };
+    let reordered = [
+        ballot::log::Entry::new(
+            ballot::types::LogIndex::new(1),
+            ballot::types::Term::new(1),
+            Command::Client {
+                id: reader,
+                op: get.clone(),
+            },
+        ),
+        entry(2, 1, put.clone()),
+    ];
+    let mut history = calls(None);
+    history[1].id = reader;
+    let out_of_order = std::panic::catch_unwind(|| check_linearizable(&history, &reordered));
+    assert!(out_of_order.is_err(), "real-time order is enforced");
+}
