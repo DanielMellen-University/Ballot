@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use ballot::{
+    consensus::Role,
     kv::{KvClient, KvCluster, KvError, KvRequest, Poll, Ticket},
     log::{ClientId, ClientOp, Command, RequestId},
     types::NodeId,
@@ -268,5 +269,99 @@ fn a_client_retrying_through_redirects_never_applies_twice() {
         assert_eq!(copies(&cluster, leader, put.id), 5);
         let mut kv = client(8, cluster.ids());
         assert_eq!(kv.get(&mut cluster, b"n", 300), Ok(some("1")));
+    }
+}
+
+#[test]
+fn a_cut_off_old_leader_never_serves_a_stale_read() {
+    for seed in 0..10 {
+        let mut cluster = KvCluster::new(5, seed + 40);
+        let mut writer = client(1, cluster.ids());
+        writer.put(&mut cluster, b"k", b"old", 500).unwrap();
+        ticks(&mut cluster, 20);
+        let old = cluster.leader().unwrap();
+        let rest: Vec<NodeId> = cluster.ids().into_iter().filter(|&n| n != old).collect();
+        cluster.net_mut().set_partition(&[old], &rest, true);
+
+        // The majority moves on and commits a newer value.
+        let mut majority_client = client(2, rest.clone());
+        assert_eq!(
+            majority_client.put(&mut cluster, b"k", b"new", 500),
+            Ok(some("old"))
+        );
+        assert_eq!(cluster.raft().node(old).unwrap().role(), Role::Leader);
+        assert_eq!(
+            cluster.store(old).unwrap().get(b"k"),
+            Some(&b"old"[..]),
+            "seed {seed}: the old leader's own state is stale"
+        );
+
+        // A read sent straight to the old leader is accepted but never answered.
+        let read = req(3, 1, ClientOp::Get { key: b"k".to_vec() });
+        let stuck = cluster.submit(old, read).unwrap();
+        for _ in 0..200 {
+            assert_eq!(cluster.poll(&stuck), Poll::Pending, "seed {seed}");
+            cluster.tick();
+        }
+
+        // A client that starts at the old leader gives up on it and reads
+        // the new value from the majority.
+        let mut order = vec![old];
+        order.extend(&rest);
+        let mut reader = client(4, order);
+        assert_eq!(
+            reader.get(&mut cluster, b"k", 500),
+            Ok(some("new")),
+            "seed {seed}"
+        );
+        assert_ne!(reader.target(), old);
+
+        // After the partition heals, every read sees the newest value.
+        cluster.net_mut().set_partition(&[old], &rest, false);
+        assert_eq!(settle(&mut cluster, &stuck, 300), Poll::Lost);
+        ticks(&mut cluster, 30);
+        assert_eq!(cluster.store(old).unwrap().get(b"k"), Some(&b"new"[..]));
+        let mut late = client(5, vec![old]);
+        assert_eq!(
+            late.get(&mut cluster, b"k", 300),
+            Ok(some("new")),
+            "seed {seed}"
+        );
+    }
+}
+
+#[test]
+fn reads_during_a_minority_partition_see_every_finished_write() {
+    for seed in 0..10 {
+        let mut cluster = KvCluster::new(5, seed + 70);
+        let ids = cluster.ids();
+        let mut kv = client(1, ids.clone());
+        kv.put(&mut cluster, b"c", b"0", 500).unwrap();
+        let leader = cluster.leader().unwrap();
+        // Cut the leader and one follower off from the other three.
+        let follower = *ids.iter().find(|&&n| n != leader).unwrap();
+        let minority = [leader, follower];
+        let majority: Vec<NodeId> = ids
+            .iter()
+            .copied()
+            .filter(|n| !minority.contains(n))
+            .collect();
+        cluster.net_mut().set_partition(&minority, &majority, true);
+        for i in 1..=5u32 {
+            let value = i.to_string();
+            kv.put(&mut cluster, b"c", value.as_bytes(), 1000).unwrap();
+            assert_eq!(
+                kv.get(&mut cluster, b"c", 1000),
+                Ok(some(&value)),
+                "seed {seed} write {i}"
+            );
+        }
+        cluster.net_mut().set_partition(&minority, &majority, false);
+        let mut fresh = client(2, minority.to_vec());
+        assert_eq!(
+            fresh.get(&mut cluster, b"c", 1000),
+            Ok(some("5")),
+            "seed {seed}"
+        );
     }
 }
