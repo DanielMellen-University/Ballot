@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use ballot::{
-    kv::{KvClient, KvCluster, KvError, KvRequest},
-    log::{ClientId, ClientOp, RequestId},
+    kv::{KvClient, KvCluster, KvError, KvRequest, Poll, Ticket},
+    log::{ClientId, ClientOp, Command, RequestId},
     types::NodeId,
 };
 
@@ -38,6 +38,48 @@ fn elect(cluster: &mut KvCluster) -> NodeId {
         cluster.tick();
     }
     panic!("no leader");
+}
+
+/// Wait for a ticket to leave `Pending`.
+fn settle(cluster: &mut KvCluster, ticket: &Ticket, max: u64) -> Poll {
+    for _ in 0..max {
+        match cluster.poll(ticket) {
+            Poll::Pending => cluster.tick(),
+            other => return other,
+        }
+    }
+    cluster.poll(ticket)
+}
+
+/// Submit to `to`, following leader hints and skipping down nodes, until
+/// a leader takes it.
+fn submit(cluster: &mut KvCluster, mut to: NodeId, request: &KvRequest) -> Ticket {
+    let ids = cluster.ids();
+    for attempt in 0..500 {
+        match cluster.submit(to, request.clone()) {
+            Ok(ticket) => return ticket,
+            Err(KvError::NotLeader {
+                leader_hint: Some(leader),
+            }) if !cluster.is_down(leader) && leader != to => to = leader,
+            Err(_) => {
+                cluster.tick();
+                to = ids[attempt % ids.len()];
+            }
+        }
+    }
+    panic!("no node took {request:?}");
+}
+
+/// How many committed entries on `node` carry request `id`.
+fn copies(cluster: &KvCluster, node: NodeId, id: RequestId) -> usize {
+    cluster
+        .raft()
+        .node(node)
+        .unwrap()
+        .applied()
+        .iter()
+        .filter(|e| matches!(&e.command, Command::Client { id: got, .. } if *got == id))
+        .count()
 }
 
 #[test]
@@ -134,4 +176,97 @@ fn a_client_finds_the_new_leader_after_a_crash() {
     assert_eq!(kv.put(&mut cluster, b"k", b"2", 500), Ok(some("1")));
     assert_ne!(kv.target(), old);
     assert_eq!(kv.get(&mut cluster, b"k", 100), Ok(some("2")));
+}
+
+#[test]
+fn the_same_request_twice_in_the_log_is_applied_once() {
+    let mut cluster = KvCluster::new(3, 2);
+    let leader = elect(&mut cluster);
+    let put = req(
+        1,
+        1,
+        ClientOp::Put {
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+        },
+    );
+    let first = cluster.submit(leader, put.clone()).unwrap();
+    let second = cluster.submit(leader, put.clone()).unwrap();
+    assert_ne!(first.index, second.index, "both copies are in the log");
+    assert_eq!(settle(&mut cluster, &first, 100), Poll::Done(None));
+    assert_eq!(
+        settle(&mut cluster, &second, 100),
+        Poll::Done(None),
+        "same answer"
+    );
+    assert_eq!(copies(&cluster, leader, put.id), 2);
+    assert_eq!(cluster.store(leader).unwrap().last_seq(ClientId::new(1)), 1);
+}
+
+#[test]
+fn a_retry_after_a_leader_change_is_applied_once_with_the_first_answer() {
+    for seed in 0..10 {
+        let mut cluster = KvCluster::new(3, seed);
+        let mut other = client(2, cluster.ids());
+        other.put(&mut cluster, b"k", b"x", 500).unwrap();
+        let old = cluster.leader().unwrap();
+
+        // Client 1 deletes k. The delete commits but the answer never reaches it.
+        let delete = req(1, 1, ClientOp::Delete { key: b"k".to_vec() });
+        let ticket = cluster.submit(old, delete.clone()).unwrap();
+        assert_eq!(settle(&mut cluster, &ticket, 100), Poll::Done(some("x")));
+
+        // Someone else writes k again, then the leader dies.
+        other.put(&mut cluster, b"k", b"y", 300).unwrap();
+        cluster.crash(old);
+
+        // Client 1 times out and sends the same delete to another node.
+        let retry_at = cluster.ids().into_iter().find(|&n| n != old).unwrap();
+        let retry = submit(&mut cluster, retry_at, &delete);
+        assert_ne!(retry.node, old);
+        assert_eq!(
+            settle(&mut cluster, &retry, 300),
+            Poll::Done(some("x")),
+            "seed {seed}: the retry gets the first answer back"
+        );
+        assert_eq!(copies(&cluster, retry.node, delete.id), 2, "seed {seed}");
+        assert_eq!(
+            other.get(&mut cluster, b"k", 300),
+            Ok(some("y")),
+            "seed {seed}: the retry did not delete the newer value"
+        );
+
+        // The old leader comes back and agrees.
+        cluster.restart(old);
+        ticks(&mut cluster, 60);
+        assert_eq!(cluster.store(old).unwrap().get(b"k"), Some(&b"y"[..]));
+    }
+}
+
+#[test]
+fn a_client_retrying_through_redirects_never_applies_twice() {
+    for seed in 0..10 {
+        let mut cluster = KvCluster::new(5, seed + 100);
+        let leader = elect(&mut cluster);
+        ticks(&mut cluster, 10);
+        // Every node gets the same put once, as a client retrying everywhere would.
+        let put = req(
+            7,
+            1,
+            ClientOp::Put {
+                key: b"n".to_vec(),
+                value: b"1".to_vec(),
+            },
+        );
+        let mut tickets = Vec::new();
+        for node in cluster.ids() {
+            tickets.push(submit(&mut cluster, node, &put));
+        }
+        for ticket in &tickets {
+            assert_eq!(settle(&mut cluster, ticket, 300), Poll::Done(None));
+        }
+        assert_eq!(copies(&cluster, leader, put.id), 5);
+        let mut kv = client(8, cluster.ids());
+        assert_eq!(kv.get(&mut cluster, b"n", 300), Ok(some("1")));
+    }
 }
