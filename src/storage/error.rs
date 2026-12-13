@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::PathBuf;
 
 use crate::types::{LogIndex, Term};
 
@@ -20,6 +21,25 @@ pub enum StorageError {
     },
     /// A snapshot must cover more of the log than the one already saved.
     StaleSnapshot { have: LogIndex, got: LogIndex },
+    /// The disk call failed. Carries what was being done and the OS error.
+    Io { action: String, error: String },
+    /// A saved file holds something a crash can't explain, such as a bad
+    /// checksum before the last record or a log that skips an index.
+    Corrupt {
+        file: PathBuf,
+        offset: u64,
+        reason: String,
+    },
+}
+
+impl StorageError {
+    /// Wraps an OS error with what was being done when it happened.
+    pub fn io(action: impl Into<String>, error: std::io::Error) -> Self {
+        StorageError::Io {
+            action: action.into(),
+            error: error.to_string(),
+        }
+    }
 }
 
 impl fmt::Display for StorageError {
@@ -48,6 +68,18 @@ impl fmt::Display for StorageError {
                 write!(
                     f,
                     "snapshot up to {got} is not newer than the saved one up to {have}"
+                )
+            }
+            StorageError::Io { action, error } => write!(f, "could not {action}: {error}"),
+            StorageError::Corrupt {
+                file,
+                offset,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "{} is damaged at byte {offset}: {reason}",
+                    file.display()
                 )
             }
         }

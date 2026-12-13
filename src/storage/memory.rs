@@ -6,7 +6,7 @@ use crate::types::{LogIndex, Term};
 
 /// Keeps everything in memory. Used by tests and the simulator until a disk
 /// backend is ready. Nothing survives the process.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct MemStorage {
     hard_state: HardState,
     /// Entries in order. `log[0]` is at index `offset + 1`.
@@ -23,6 +23,31 @@ impl MemStorage {
     /// Makes an empty store.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A store that starts after `offset`, whose entry has `offset_term`,
+    /// with an empty log. [`super::DiskStorage`] builds its view with this
+    /// and then appends the entries it reads back.
+    pub(super) fn from_parts(
+        hard_state: HardState,
+        offset: LogIndex,
+        offset_term: Term,
+        snapshot: Option<Snapshot>,
+        kv: BTreeMap<Vec<u8>, Vec<u8>>,
+    ) -> Self {
+        MemStorage {
+            hard_state,
+            log: Vec::new(),
+            offset,
+            offset_term,
+            snapshot,
+            kv,
+        }
+    }
+
+    /// Index and term of the last entry folded into the snapshot.
+    pub(super) fn offset(&self) -> (LogIndex, Term) {
+        (self.offset, self.offset_term)
     }
 
     fn position(&self, index: LogIndex) -> usize {

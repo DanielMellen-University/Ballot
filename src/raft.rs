@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::Path;
 
 use crate::consensus::{CampaignError, Node, Role, TermObservation};
 use crate::election::{
@@ -23,7 +24,7 @@ use crate::election::{
 };
 use crate::log::{Command, Entry};
 use crate::sim_network::{Message, SimNetwork};
-use crate::storage::{MemStorage, Storage, StorageError};
+use crate::storage::{DiskStorage, Durability, MemStorage, Reopen, Storage, StorageError};
 use crate::types::{LogIndex, NodeId, Term};
 
 /// Ticks between leader heartbeats. Well under [`TIMEOUT_MIN`] so a
@@ -167,6 +168,11 @@ impl<S: Storage> Raft<S> {
 
     pub fn term(&self) -> Term {
         self.node.term()
+    }
+
+    /// Who this node voted for in its current term, if anyone.
+    pub fn voted_for(&self) -> Option<NodeId> {
+        self.node.voted_for()
     }
 
     /// Leader this node knows for its current term, if any.
@@ -604,43 +610,76 @@ impl<S: Storage> Raft<S> {
 /// A whole cluster of Raft nodes on the simulated network, for tests.
 /// One [`RaftCluster::tick`] ticks every live node, then delivers every
 /// ready message (and the replies it causes) before simulated time moves.
-pub struct RaftCluster {
-    nodes: Vec<Raft<MemStorage>>,
+///
+/// Nodes run on [`MemStorage`] by default. [`RaftCluster::on_disk`] runs
+/// them on [`DiskStorage`], where a restart reopens the node's directory.
+pub struct RaftCluster<S: Storage = MemStorage> {
+    nodes: Vec<Raft<S>>,
     down: BTreeSet<NodeId>,
     net: SimNetwork<RaftMessage>,
     seed: u64,
 }
 
 impl RaftCluster {
-    /// Nodes `1..=size`, each seeded from `seed` and its own id.
+    /// Nodes `1..=size` on fresh memory stores, each seeded from `seed`
+    /// and its own id.
     pub fn new(size: usize, seed: u64) -> Self {
-        let ids: Vec<NodeId> = (1..=size as u64).map(NodeId::new).collect();
+        let stores = (0..size).map(|_| MemStorage::default()).collect();
+        Self::with_stores(stores, seed).expect("memory storage")
+    }
+}
+
+impl RaftCluster<DiskStorage> {
+    /// Nodes `1..=size`, each keeping its state in `dir/n<id>`. A directory
+    /// that already holds a node's files picks up where it left off, so
+    /// calling this again on the same `dir` restarts the whole cluster
+    /// from disk.
+    pub fn on_disk(
+        dir: impl AsRef<Path>,
+        size: usize,
+        seed: u64,
+        durability: Durability,
+    ) -> Result<Self, StorageError> {
+        let stores = (1..=size as u64)
+            .map(|id| {
+                DiskStorage::open_with(dir.as_ref().join(NodeId::new(id).to_string()), durability)
+            })
+            .collect::<Result<_, _>>()?;
+        Self::with_stores(stores, seed)
+    }
+}
+
+impl<S: Reopen> RaftCluster<S> {
+    /// One node per store, with ids `1..=stores.len()` in order. Each node
+    /// loads its term, vote and log from its store.
+    pub fn with_stores(stores: Vec<S>, seed: u64) -> Result<Self, StorageError> {
+        let ids: Vec<NodeId> = (1..=stores.len() as u64).map(NodeId::new).collect();
         let nodes = ids
             .iter()
-            .map(|&id| {
+            .zip(stores)
+            .map(|(&id, store)| {
                 let peers = ids.iter().copied().filter(|&p| p != id).collect();
-                let node = Node::open(id, MemStorage::default()).expect("fresh storage");
-                Raft::new(node, peers, seed)
+                Ok(Raft::new(Node::open(id, store)?, peers, seed))
             })
-            .collect();
-        Self {
+            .collect::<Result<_, StorageError>>()?;
+        Ok(Self {
             nodes,
             down: BTreeSet::new(),
             net: SimNetwork::new(seed),
             seed,
-        }
+        })
     }
 
     /// Every node, crashed ones included.
-    pub fn nodes(&self) -> &[Raft<MemStorage>] {
+    pub fn nodes(&self) -> &[Raft<S>] {
         &self.nodes
     }
 
-    pub fn node(&self, id: NodeId) -> Option<&Raft<MemStorage>> {
+    pub fn node(&self, id: NodeId) -> Option<&Raft<S>> {
         self.nodes.iter().find(|n| n.id() == id)
     }
 
-    pub fn node_mut(&mut self, id: NodeId) -> Option<&mut Raft<MemStorage>> {
+    pub fn node_mut(&mut self, id: NodeId) -> Option<&mut Raft<S>> {
         self.nodes.iter_mut().find(|n| n.id() == id)
     }
 
@@ -697,7 +736,9 @@ impl RaftCluster {
     }
 
     /// Bring a crashed node back from its storage. Term, vote and log
-    /// survive; role, commit index and applied entries start over.
+    /// survive; role, commit index and applied entries start over and are
+    /// relearned from the leader. On disk the store is closed and opened
+    /// again from its directory.
     pub fn restart(&mut self, id: NodeId) {
         if !self.down.remove(&id) {
             return;
@@ -707,7 +748,8 @@ impl RaftCluster {
         };
         let old = self.nodes.remove(position);
         let peers = old.peers().to_vec();
-        let node = Node::open(id, old.into_storage()).expect("memory storage");
+        let store = old.into_storage().reopen().expect("reopen storage");
+        let node = Node::open(id, store).expect("load term and vote");
         let seed = self.seed ^ self.net.now();
         self.nodes.insert(position, Raft::new(node, peers, seed));
     }
@@ -716,7 +758,7 @@ impl RaftCluster {
         let mut outgoing = Vec::new();
         for node in &mut self.nodes {
             if !self.down.contains(&node.id()) {
-                outgoing.extend(node.tick().expect("memory storage"));
+                outgoing.extend(node.tick().expect("storage"));
             }
         }
         for message in outgoing {
@@ -729,7 +771,7 @@ impl RaftCluster {
             let Some(node) = self.nodes.iter_mut().find(|n| n.id() == message.to) else {
                 continue;
             };
-            for reply in node.handle(message).expect("memory storage") {
+            for reply in node.handle(message).expect("storage") {
                 self.net.send(reply.from, reply.to, reply.payload);
             }
         }

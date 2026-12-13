@@ -6,6 +6,7 @@ use super::Answer;
 use super::cluster::{KvCluster, KvError, KvRequest, Poll, Ticket};
 use crate::election::TIMEOUT_MAX;
 use crate::log::{ClientId, ClientOp, RequestId};
+use crate::storage::Reopen;
 use crate::types::NodeId;
 
 /// Ticks a client waits on one node before it gives up on it and sends
@@ -103,7 +104,7 @@ impl KvClient {
     /// Move the request in flight along by one step: check on it, and send
     /// or resend it if needed. Returns the answer once it has committed.
     /// Call once per cluster tick.
-    pub fn step(&mut self, cluster: &mut KvCluster) -> Option<Answer> {
+    pub fn step<S: Reopen>(&mut self, cluster: &mut KvCluster<S>) -> Option<Answer> {
         let flight = self.in_flight.as_mut()?;
         if let Some(ticket) = &flight.ticket {
             match cluster.poll(ticket) {
@@ -161,7 +162,11 @@ impl KvClient {
     /// Keep stepping and ticking until the request in flight answers.
     /// On timeout the request stays in flight and a later [`KvClient::wait`]
     /// picks it up again.
-    pub fn wait(&mut self, cluster: &mut KvCluster, max_ticks: u64) -> Result<Answer, KvError> {
+    pub fn wait<S: Reopen>(
+        &mut self,
+        cluster: &mut KvCluster<S>,
+        max_ticks: u64,
+    ) -> Result<Answer, KvError> {
         let Some(id) = self.in_flight() else {
             panic!("no request in flight");
         };
@@ -176,9 +181,9 @@ impl KvClient {
 
     /// Read `key`. Linearizable: the answer reflects every write that
     /// finished before this call started.
-    pub fn get(
+    pub fn get<S: Reopen>(
         &mut self,
-        cluster: &mut KvCluster,
+        cluster: &mut KvCluster<S>,
         key: &[u8],
         max_ticks: u64,
     ) -> Result<Answer, KvError> {
@@ -187,9 +192,9 @@ impl KvClient {
     }
 
     /// Set `key` to `value`. Returns the value it replaced.
-    pub fn put(
+    pub fn put<S: Reopen>(
         &mut self,
-        cluster: &mut KvCluster,
+        cluster: &mut KvCluster<S>,
         key: &[u8],
         value: &[u8],
         max_ticks: u64,
@@ -202,9 +207,9 @@ impl KvClient {
     }
 
     /// Remove `key`. Returns the value it removed.
-    pub fn delete(
+    pub fn delete<S: Reopen>(
         &mut self,
-        cluster: &mut KvCluster,
+        cluster: &mut KvCluster<S>,
         key: &[u8],
         max_ticks: u64,
     ) -> Result<Answer, KvError> {
