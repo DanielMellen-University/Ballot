@@ -8,7 +8,7 @@ Items are ranked from highest priority. Agents claim the lowest-numbered open it
 4. **Roles and terms (done).** Follower, candidate and leader states; term numbers; stepping down on a higher term. Done when a node with an older term steps down when it sees a newer one.
 5. **Leader election (done).** Randomized election timeouts and RequestVote. Done when 3 and 5 node clusters elect exactly one leader, and split votes retry.
 6. **Log replication (done).** AppendEntries, commit once a majority has the entry. Done when a client write is committed on a majority and applied in log order.
-7. **KV state machine and client API.** Put, get and delete applied from the committed log; followers point clients to the leader. Done when committed puts show up in get, and a follower returns the leader's address.
+7. **KV state machine and client API (done).** Put, get and delete applied from the committed log; followers point clients to the leader. Done when committed puts show up in get, and a follower returns the leader's address.
 8. **Persistence and restart.** Save term, vote and log before replying. Done when a restarted node keeps its vote and log.
 9. **Snapshots and log compaction.** Snapshot the state, trim the log, send snapshots to lagging followers. Done when a lagging follower installs a snapshot and catches up.
 10. **Linearizable reads.** ReadIndex so a read never returns a value older than a finished write. Done when reads during leader changes never return stale values in seeded tests.
