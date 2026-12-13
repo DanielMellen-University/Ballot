@@ -11,7 +11,7 @@ Items are ranked from highest priority. Agents claim the lowest-numbered open it
 7. **KV state machine and client API (done).** Put, get and delete applied from the committed log; followers point clients to the leader. Done when committed puts show up in get, and a follower returns the leader's address.
 8. **Persistence and restart (done).** Save term, vote and log before replying. Done when a restarted node keeps its vote and log.
 9. **Snapshots and log compaction (done).** Snapshot the state, trim the log, send snapshots to lagging followers. Done when a lagging follower installs a snapshot and catches up.
-10. **Linearizable reads.** ReadIndex so a read never returns a value older than a finished write. Done when reads during leader changes never return stale values in seeded tests.
+10. **Linearizable reads (done).** ReadIndex so a read never returns a value older than a finished write. Done when reads during leader changes never return stale values in seeded tests.
 11. **Membership changes.** Add or remove one node at a time while the cluster runs. Done when nodes are added and removed with never two leaders in one term.
 12. **Real TCP transport.** Same messages over TCP sockets. Done when three processes on one machine elect a leader and replicate a write.
 13. **Two-machine demo.** Nodes on Ghost and battlestation. Done when a write on one machine is read on the other, and killing one node keeps a majority serving.
