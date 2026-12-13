@@ -97,6 +97,34 @@ reordering, partitions, crashes and restarts. It checks that every answer
 matches a replay of the committed log, that a request that finished before
 another started sits earlier in the log, and the Raft safety rules.
 
+## Snapshots and log compaction
+
+`KvCluster::take_snapshot` saves a node's store, client sessions included,
+as a snapshot and trims its log up to there. `KvCluster::set_snapshot_threshold`
+does the same on every node once it has applied that many entries past its
+last snapshot.
+
+- `Raft::compact` only takes a snapshot of applied entries, with the term
+  the log has for its last one, so a snapshot never holds anything
+  uncommitted.
+- When a follower needs an entry the leader has already folded away, the
+  leader sends its whole snapshot with InstallSnapshot. The follower saves
+  it, keeps any log entries after it that still agree, and loads its store
+  from it. A snapshot that does not reach past the follower's commit index,
+  late or duplicated, changes nothing.
+- AppendEntries that start inside a follower's snapshot skip ahead to it,
+  since everything there is committed. Votes compare against the snapshot's
+  last index and term when the log after it is empty.
+- A restarted node counts its snapshot as committed, loads its store from
+  it and replays only the entries after it.
+
+`tests/snapshot.rs` has a partitioned follower install a snapshot and catch
+up, a crashed follower do the same on disk, stale and duplicate
+InstallSnapshot messages, and a whole cluster restarting from snapshots plus
+log tails. `tests/kv.rs` runs the fault workloads with snapshots every one
+to eight entries, in memory and on disk, and checks every answer is still
+linearizable.
+
 ## Persistence and restart
 
 `ballot::storage::DiskStorage` keeps a node's term, vote, log, snapshot and
@@ -110,8 +138,9 @@ crash can't explain is reported as corrupt.
 `RaftCluster::on_disk` and `KvCluster::on_disk` give every node its own
 directory. `restart` closes a crashed node's files and opens them again, and
 calling `on_disk` on the same directory brings a whole stopped cluster back.
-A restarted node keeps its term, vote and log, then relearns the commit
-index from the leader and replays the committed log into its KV store.
+A restarted node keeps its term, vote, snapshot and log, loads its KV store
+from the snapshot, then relearns the commit index from the leader and
+replays the committed entries after the snapshot.
 
 `tests/disk.rs` checks reopening, torn and damaged files, and a crash
 between saving a snapshot and trimming the log. `tests/restart.rs` crashes

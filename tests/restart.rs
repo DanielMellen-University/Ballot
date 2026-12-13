@@ -170,7 +170,7 @@ fn granted(out: &[Message<RaftMessage>]) -> bool {
 
 fn open_node(dir: &TempDir) -> Raft<DiskStorage> {
     let store = DiskStorage::open(dir.path()).unwrap();
-    Raft::new(Node::open(id(1), store).unwrap(), vec![id(2), id(3)], 1)
+    Raft::new(Node::open(id(1), store).unwrap(), vec![id(2), id(3)], 1).unwrap()
 }
 
 #[test]

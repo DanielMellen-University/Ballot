@@ -11,6 +11,10 @@
 //! with nothing new, so followers keep resetting their election timers and a
 //! healthy leader is never challenged.
 //!
+//! [`Raft::compact`] folds applied entries into a snapshot and trims the
+//! log. When a follower needs an entry the leader has already folded away,
+//! the leader sends its snapshot with InstallSnapshot instead.
+//!
 //! [`RaftCluster`] wires nodes through the simulated network, with crash
 //! and restart, for tests.
 
@@ -24,7 +28,9 @@ use crate::election::{
 };
 use crate::log::{Command, Entry};
 use crate::sim_network::{Message, SimNetwork};
-use crate::storage::{DiskStorage, Durability, MemStorage, Reopen, Storage, StorageError};
+use crate::storage::{
+    DiskStorage, Durability, MemStorage, Reopen, Snapshot, Storage, StorageError,
+};
 use crate::types::{LogIndex, NodeId, Term};
 
 /// Ticks between leader heartbeats. Well under [`TIMEOUT_MIN`] so a
@@ -59,6 +65,25 @@ pub struct AppendEntriesReply {
     pub conflict_index: LogIndex,
 }
 
+/// InstallSnapshot RPC arguments. A leader sends its whole snapshot in one
+/// message when a follower needs entries the leader has already folded
+/// into it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallSnapshot {
+    pub term: Term,
+    pub leader_id: NodeId,
+    pub snapshot: Snapshot,
+}
+
+/// InstallSnapshot RPC reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstallSnapshotReply {
+    pub term: Term,
+    /// The last index where the follower now matches the leader. Zero when
+    /// the request came from an old term and was refused.
+    pub match_index: LogIndex,
+}
+
 /// Every message a Raft node sends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RaftMessage {
@@ -66,6 +91,8 @@ pub enum RaftMessage {
     RequestVoteReply(RequestVoteReply),
     AppendEntries(AppendEntries),
     AppendEntriesReply(AppendEntriesReply),
+    InstallSnapshot(InstallSnapshot),
+    InstallSnapshotReply(InstallSnapshotReply),
 }
 
 /// Why a proposal was refused.
@@ -91,6 +118,59 @@ impl fmt::Display for ProposeError {
 impl std::error::Error for ProposeError {}
 
 impl From<StorageError> for ProposeError {
+    fn from(err: StorageError) -> Self {
+        Self::Storage(err)
+    }
+}
+
+/// Why a snapshot could not replace the start of a node's log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompactError {
+    /// The node already has a snapshot that reaches this far.
+    Stale {
+        have: LogIndex,
+        got: LogIndex,
+    },
+    /// The snapshot covers entries the node has not applied yet.
+    NotApplied {
+        index: LogIndex,
+        last_applied: LogIndex,
+    },
+    /// The snapshot's last term is not the term of that entry in the log.
+    TermMismatch {
+        index: LogIndex,
+        log: Term,
+        snapshot: Term,
+    },
+    Storage(StorageError),
+}
+
+impl fmt::Display for CompactError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stale { have, got } => {
+                write!(f, "snapshot at {got} is not past the one at {have}")
+            }
+            Self::NotApplied {
+                index,
+                last_applied,
+            } => write!(f, "snapshot at {index} is past last applied {last_applied}"),
+            Self::TermMismatch {
+                index,
+                log,
+                snapshot,
+            } => write!(
+                f,
+                "snapshot says entry {index} has term {snapshot}, log says {log}"
+            ),
+            Self::Storage(err) => write!(f, "could not save snapshot: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for CompactError {}
+
+impl From<StorageError> for CompactError {
     fn from(err: StorageError) -> Self {
         Self::Storage(err)
     }
@@ -125,7 +205,10 @@ pub struct Raft<S: Storage> {
     votes: BTreeSet<NodeId>,
     leader: Option<NodeId>,
     commit_index: LogIndex,
-    /// Committed entries applied so far, in log order.
+    /// Last index the snapshot covers. Everything up to here is committed
+    /// and applied.
+    snapshot_index: LogIndex,
+    /// Committed entries applied since the snapshot, in log order.
     applied: Vec<Entry>,
     heartbeat_elapsed: u64,
     /// Leader only: progress per peer.
@@ -133,9 +216,15 @@ pub struct Raft<S: Storage> {
 }
 
 impl<S: Storage> Raft<S> {
-    /// Wrap a node that loaded its term, vote and log from storage. The
-    /// commit index starts at zero and is relearned from the leader.
-    pub fn new(node: Node<S>, peers: Vec<NodeId>, seed: u64) -> Self {
+    /// Wrap a node that loaded its term, vote, snapshot and log from
+    /// storage. Everything the snapshot covers counts as committed and
+    /// applied. The commit index past it is relearned from the leader.
+    pub fn new(node: Node<S>, peers: Vec<NodeId>, seed: u64) -> Result<Self, StorageError> {
+        let snapshot_index = node
+            .storage()
+            .first_index()?
+            .prev()
+            .expect("the first index is at least 1");
         let rng = seed ^ node.id().get().wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut raft = Self {
             node,
@@ -145,13 +234,14 @@ impl<S: Storage> Raft<S> {
             timeout: TIMEOUT_MIN,
             votes: BTreeSet::new(),
             leader: None,
-            commit_index: LogIndex::ZERO,
+            commit_index: snapshot_index,
+            snapshot_index,
             applied: Vec::new(),
             heartbeat_elapsed: 0,
             progress: BTreeMap::new(),
         };
         raft.reroll_timeout();
-        raft
+        Ok(raft)
     }
 
     pub fn id(&self) -> NodeId {
@@ -185,14 +275,71 @@ impl<S: Storage> Raft<S> {
         self.commit_index
     }
 
-    /// Entries applied so far, in log order. Always the committed prefix.
+    /// Entries applied since the snapshot, in log order. With no snapshot
+    /// this is the whole committed prefix from index 1.
     pub fn applied(&self) -> &[Entry] {
         &self.applied
     }
 
     /// Index of the last applied entry.
     pub fn last_applied(&self) -> LogIndex {
-        LogIndex::new(self.applied.len() as u64)
+        LogIndex::new(self.snapshot_index.get() + self.applied.len() as u64)
+    }
+
+    /// The applied entry at `index`, unless a snapshot has folded it away.
+    pub fn applied_entry(&self, index: LogIndex) -> Option<&Entry> {
+        let offset = index.get().checked_sub(self.snapshot_index.get() + 1)?;
+        self.applied.get(usize::try_from(offset).ok()?)
+    }
+
+    /// Last index the node's snapshot covers, or zero without one.
+    pub fn snapshot_index(&self) -> LogIndex {
+        self.snapshot_index
+    }
+
+    /// The node's latest snapshot, if it has one.
+    pub fn snapshot(&self) -> Result<Option<Snapshot>, StorageError> {
+        self.node.storage().snapshot()
+    }
+
+    /// Term of the entry at `index`, which must be in the log or be the
+    /// last index the snapshot covers.
+    pub fn term_at(&self, index: LogIndex) -> Result<Term, StorageError> {
+        self.node.storage().term_at(index)
+    }
+
+    /// Saves `snapshot` as the node's state up to its last index and drops
+    /// the log entries it covers. Only applied entries can be folded in,
+    /// and the snapshot's term must match the log, so a snapshot always
+    /// holds committed state.
+    pub fn compact(&mut self, snapshot: Snapshot) -> Result<(), CompactError> {
+        let meta = snapshot.meta;
+        if meta.last_index <= self.snapshot_index {
+            return Err(CompactError::Stale {
+                have: self.snapshot_index,
+                got: meta.last_index,
+            });
+        }
+        let last_applied = self.last_applied();
+        if meta.last_index > last_applied {
+            return Err(CompactError::NotApplied {
+                index: meta.last_index,
+                last_applied,
+            });
+        }
+        let log = self.node.storage().term_at(meta.last_index)?;
+        if log != meta.last_term {
+            return Err(CompactError::TermMismatch {
+                index: meta.last_index,
+                log,
+                snapshot: meta.last_term,
+            });
+        }
+        self.node.storage_mut().save_snapshot(snapshot)?;
+        let folded = meta.last_index.get() - self.snapshot_index.get();
+        self.applied.drain(..folded as usize);
+        self.snapshot_index = meta.last_index;
+        Ok(())
     }
 
     /// Leader only: highest index known to match on `peer`.
@@ -349,11 +496,21 @@ impl<S: Storage> Raft<S> {
         peers.into_iter().map(|peer| self.append_to(peer)).collect()
     }
 
-    /// AppendEntries for `peer` starting at its next index.
+    /// AppendEntries for `peer` starting at its next index, or the whole
+    /// snapshot when that entry is already folded into it.
     fn append_to(&self, peer: NodeId) -> Result<Message<RaftMessage>, StorageError> {
         let store = self.node.storage();
         let end = store.last_index()?.next();
         let next = self.progress[&peer].next.min(end);
+        if next <= self.snapshot_index {
+            let snapshot = store.snapshot()?.expect("a compacted log has a snapshot");
+            let request = InstallSnapshot {
+                term: self.term(),
+                leader_id: self.id(),
+                snapshot,
+            };
+            return Ok(self.message(peer, RaftMessage::InstallSnapshot(request)));
+        }
         let prev_log_index = next.prev().unwrap_or(LogIndex::ZERO);
         let batch_end = LogIndex::new(next.get().saturating_add(MAX_BATCH)).min(end);
         let request = AppendEntries {
@@ -386,6 +543,16 @@ impl<S: Storage> Raft<S> {
                 )])
             }
             RaftMessage::AppendEntriesReply(reply) => self.handle_append_reply(message.from, reply),
+            RaftMessage::InstallSnapshot(request) => {
+                let reply = self.handle_install_snapshot(request)?;
+                Ok(vec![self.message(
+                    message.from,
+                    RaftMessage::InstallSnapshotReply(reply),
+                )])
+            }
+            RaftMessage::InstallSnapshotReply(reply) => {
+                self.handle_snapshot_reply(message.from, reply)
+            }
         }
     }
 
@@ -454,7 +621,7 @@ impl<S: Storage> Raft<S> {
     /// is built, so a success reply always means the entries are stored.
     fn handle_append(
         &mut self,
-        request: AppendEntries,
+        mut request: AppendEntries,
     ) -> Result<AppendEntriesReply, StorageError> {
         let reject = |term, conflict_index| AppendEntriesReply {
             term,
@@ -471,6 +638,25 @@ impl<S: Storage> Raft<S> {
         self.leader = Some(request.leader_id);
         self.reroll_timeout();
         let term = self.term();
+
+        // Everything up to the snapshot is committed and matches the
+        // leader, so a request that starts inside it skips ahead to it.
+        if request.prev_log_index < self.snapshot_index {
+            let last_sent =
+                LogIndex::new(request.prev_log_index.get() + request.entries.len() as u64);
+            let skip = (self.snapshot_index.get() - request.prev_log_index.get()) as usize;
+            if skip >= request.entries.len() {
+                return Ok(AppendEntriesReply {
+                    term,
+                    success: true,
+                    match_index: last_sent,
+                    conflict_index: last_sent.next(),
+                });
+            }
+            request.entries.drain(..skip);
+            request.prev_log_index = self.snapshot_index;
+            request.prev_log_term = self.node.storage().term_at(self.snapshot_index)?;
+        }
 
         let store = self.node.storage();
         let last = store.last_index()?;
@@ -546,21 +732,81 @@ impl<S: Storage> Raft<S> {
             return Ok(Vec::new());
         };
         if reply.success {
-            // Replies can arrive late or out of order, so match only grows.
-            progress.matched = progress.matched.max(reply.match_index);
-            progress.next = progress.next.max(progress.matched.next());
-            let behind = progress.next <= last;
-            self.advance_commit()?;
-            if behind {
-                return Ok(vec![self.append_to(from)?]);
-            }
-            return Ok(Vec::new());
+            return self.record_match(from, reply.match_index);
         }
         progress.next = reply
             .conflict_index
             .min(last.next())
             .max(progress.matched.next());
         Ok(vec![self.append_to(from)?])
+    }
+
+    /// Follower side of InstallSnapshot. The snapshot is saved before the
+    /// reply is built. One that does not reach past the commit index is old
+    /// news: the follower already matches the leader that far, so nothing
+    /// changes and the reply says so. Otherwise the snapshot replaces the
+    /// log up to its last index. Entries after it stay only when the log
+    /// agrees with the snapshot's last entry.
+    fn handle_install_snapshot(
+        &mut self,
+        request: InstallSnapshot,
+    ) -> Result<InstallSnapshotReply, StorageError> {
+        if request.term < self.term() {
+            return Ok(InstallSnapshotReply {
+                term: self.term(),
+                match_index: LogIndex::ZERO,
+            });
+        }
+        self.observe(request.term)?;
+        debug_assert_ne!(self.role(), Role::Leader, "two leaders in one term");
+        self.node.step_down();
+        self.leader = Some(request.leader_id);
+        self.reroll_timeout();
+        let last_index = request.snapshot.meta.last_index;
+        if last_index > self.commit_index {
+            self.node.storage_mut().save_snapshot(request.snapshot)?;
+            self.commit_index = last_index;
+            self.snapshot_index = last_index;
+            self.applied.clear();
+        }
+        Ok(InstallSnapshotReply {
+            term: self.term(),
+            match_index: last_index,
+        })
+    }
+
+    /// Leader side of an InstallSnapshot reply.
+    fn handle_snapshot_reply(
+        &mut self,
+        from: NodeId,
+        reply: InstallSnapshotReply,
+    ) -> Result<Outbox, StorageError> {
+        if reply.term > self.term() {
+            self.observe(reply.term)?;
+            return Ok(Vec::new());
+        }
+        if self.role() != Role::Leader || reply.term != self.term() {
+            return Ok(Vec::new());
+        }
+        self.record_match(from, reply.match_index)
+    }
+
+    /// Note that `from` matches the leader up to `index`, commit what that
+    /// allows and send the follower whatever it still lacks.
+    fn record_match(&mut self, from: NodeId, index: LogIndex) -> Result<Outbox, StorageError> {
+        let last = self.node.storage().last_index()?;
+        let Some(progress) = self.progress.get_mut(&from) else {
+            return Ok(Vec::new());
+        };
+        // Replies can arrive late or out of order, so match only grows.
+        progress.matched = progress.matched.max(index);
+        progress.next = progress.next.max(progress.matched.next());
+        let behind = progress.next <= last;
+        self.advance_commit()?;
+        if behind {
+            return Ok(vec![self.append_to(from)?]);
+        }
+        Ok(Vec::new())
     }
 
     /// Commit the highest entry from the current term that a majority
@@ -659,7 +905,7 @@ impl<S: Reopen> RaftCluster<S> {
             .zip(stores)
             .map(|(&id, store)| {
                 let peers = ids.iter().copied().filter(|&p| p != id).collect();
-                Ok(Raft::new(Node::open(id, store)?, peers, seed))
+                Raft::new(Node::open(id, store)?, peers, seed)
             })
             .collect::<Result<_, StorageError>>()?;
         Ok(Self {
@@ -735,10 +981,10 @@ impl<S: Reopen> RaftCluster<S> {
         self.down.insert(id);
     }
 
-    /// Bring a crashed node back from its storage. Term, vote and log
-    /// survive; role, commit index and applied entries start over and are
-    /// relearned from the leader. On disk the store is closed and opened
-    /// again from its directory.
+    /// Bring a crashed node back from its storage. Term, vote, snapshot
+    /// and log survive. The commit index restarts at the snapshot, and the
+    /// rest is relearned from the leader. On disk the store is closed and
+    /// opened again from its directory.
     pub fn restart(&mut self, id: NodeId) {
         if !self.down.remove(&id) {
             return;
@@ -751,7 +997,8 @@ impl<S: Reopen> RaftCluster<S> {
         let store = old.into_storage().reopen().expect("reopen storage");
         let node = Node::open(id, store).expect("load term and vote");
         let seed = self.seed ^ self.net.now();
-        self.nodes.insert(position, Raft::new(node, peers, seed));
+        let raft = Raft::new(node, peers, seed).expect("load snapshot");
+        self.nodes.insert(position, raft);
     }
 
     pub fn tick(&mut self) {
@@ -823,7 +1070,7 @@ mod tests {
             })
             .unwrap();
         let peers = (2..=peers + 1).map(id).collect();
-        Raft::new(Node::open(id(1), store).unwrap(), peers, 5)
+        Raft::new(Node::open(id(1), store).unwrap(), peers, 5).unwrap()
     }
 
     fn append(
@@ -1134,5 +1381,270 @@ mod tests {
         let proposal = raft.propose(Command::Noop).unwrap();
         assert!(proposal.messages.is_empty());
         assert_eq!(raft.commit_index(), proposal.index);
+    }
+
+    fn snapshot_at(index: u64, term: u64) -> Snapshot {
+        Snapshot {
+            meta: crate::storage::SnapshotMeta {
+                last_index: LogIndex::new(index),
+                last_term: Term::new(term),
+            },
+            data: format!("state at {index}").into_bytes(),
+        }
+    }
+
+    /// A single node leading term 1 with `n` committed puts after its no-op.
+    fn applied_leader(n: u64) -> Raft<MemStorage> {
+        let (mut raft, _) = leader(0, &[], 0);
+        for i in 0..n {
+            raft.propose(entry(i + 2, 1).command).unwrap();
+        }
+        assert_eq!(raft.last_applied(), LogIndex::new(n + 1));
+        raft
+    }
+
+    #[test]
+    fn compacting_folds_applied_entries_into_the_snapshot() {
+        let mut raft = applied_leader(4);
+        let tail = raft.applied()[3..].to_vec();
+        raft.compact(snapshot_at(3, 1)).unwrap();
+        assert_eq!(raft.snapshot_index(), LogIndex::new(3));
+        assert_eq!(raft.last_applied(), LogIndex::new(5));
+        assert_eq!(raft.applied(), &tail[..]);
+        assert_eq!(raft.applied_entry(LogIndex::new(3)), None);
+        assert_eq!(raft.applied_entry(LogIndex::new(4)), Some(&tail[0]));
+        let log: Vec<u64> = raft.log().unwrap().iter().map(|e| e.index.get()).collect();
+        assert_eq!(log, [4, 5]);
+        assert_eq!(raft.term_at(LogIndex::new(3)).unwrap(), Term::new(1));
+        assert_eq!(raft.snapshot().unwrap(), Some(snapshot_at(3, 1)));
+
+        let index = raft.propose(Command::Noop).unwrap().index;
+        assert_eq!(index, LogIndex::new(6), "indexes go on past the snapshot");
+        assert_eq!(raft.last_applied(), index);
+    }
+
+    #[test]
+    fn compacting_refuses_stale_unapplied_or_mismatched_snapshots() {
+        let mut raft = applied_leader(3);
+        assert_eq!(
+            raft.compact(snapshot_at(5, 1)),
+            Err(CompactError::NotApplied {
+                index: LogIndex::new(5),
+                last_applied: LogIndex::new(4),
+            })
+        );
+        assert_eq!(
+            raft.compact(snapshot_at(2, 7)),
+            Err(CompactError::TermMismatch {
+                index: LogIndex::new(2),
+                log: Term::new(1),
+                snapshot: Term::new(7),
+            })
+        );
+        raft.compact(snapshot_at(4, 1)).unwrap();
+        assert_eq!(
+            raft.compact(snapshot_at(4, 1)),
+            Err(CompactError::Stale {
+                have: LogIndex::new(4),
+                got: LogIndex::new(4),
+            })
+        );
+        assert!(raft.applied().is_empty());
+        assert_eq!(raft.log().unwrap(), []);
+    }
+
+    #[test]
+    fn a_node_opened_from_a_snapshot_counts_it_as_committed() {
+        let raft = applied_leader(4);
+        let mut store = raft.into_storage();
+        store.save_snapshot(snapshot_at(3, 1)).unwrap();
+        let raft = Raft::new(Node::open(id(1), store).unwrap(), vec![id(2)], 9).unwrap();
+        assert_eq!(raft.role(), Role::Follower);
+        assert_eq!(raft.snapshot_index(), LogIndex::new(3));
+        assert_eq!(raft.commit_index(), LogIndex::new(3));
+        assert_eq!(raft.last_applied(), LogIndex::new(3));
+        assert!(raft.applied().is_empty());
+        let log: Vec<u64> = raft.log().unwrap().iter().map(|e| e.index.get()).collect();
+        assert_eq!(log, [4, 5], "the tail after the snapshot stays");
+    }
+
+    fn install(raft: &mut Raft<MemStorage>, term: u64, snapshot: Snapshot) -> InstallSnapshotReply {
+        let request = InstallSnapshot {
+            term: Term::new(term),
+            leader_id: id(2),
+            snapshot,
+        };
+        let out = raft
+            .handle(Message {
+                from: id(2),
+                to: id(1),
+                payload: RaftMessage::InstallSnapshot(request),
+            })
+            .unwrap();
+        match out.as_slice() {
+            [
+                Message {
+                    to,
+                    payload: RaftMessage::InstallSnapshotReply(reply),
+                    ..
+                },
+            ] if *to == id(2) => *reply,
+            other => panic!("expected one snapshot reply to n2, got {other:?}"),
+        }
+    }
+
+    fn indexes(raft: &Raft<MemStorage>) -> Vec<u64> {
+        raft.log().unwrap().iter().map(|e| e.index.get()).collect()
+    }
+
+    #[test]
+    fn a_leader_sends_its_snapshot_to_a_follower_behind_it() {
+        let (mut raft, _) = leader(1, &[1, 1, 1], 2);
+        reply(&mut raft, 2, true, 4);
+        assert_eq!(raft.last_applied(), LogIndex::new(4));
+        raft.compact(snapshot_at(3, 1)).unwrap();
+
+        let out = reply(&mut raft, 3, false, 1);
+        let [
+            Message {
+                to,
+                payload: RaftMessage::InstallSnapshot(request),
+                ..
+            },
+        ] = out.as_slice()
+        else {
+            panic!("expected a snapshot, got {out:?}");
+        };
+        assert_eq!(*to, id(3));
+        assert_eq!(request.term, raft.term());
+        assert_eq!(request.leader_id, id(1));
+        assert_eq!(request.snapshot, snapshot_at(3, 1));
+
+        let done = InstallSnapshotReply {
+            term: raft.term(),
+            match_index: LogIndex::new(3),
+        };
+        let out = raft
+            .handle(Message {
+                from: id(3),
+                to: id(1),
+                payload: RaftMessage::InstallSnapshotReply(done),
+            })
+            .unwrap();
+        assert_eq!(raft.match_index(id(3)), Some(LogIndex::new(3)));
+        let sent = appends(&out);
+        assert_eq!(sent[0].1.prev_log_index, LogIndex::new(3));
+        assert_eq!(sent[0].1.prev_log_term, Term::new(1));
+        assert_eq!(indexes_of(&sent[0].1.entries), [4]);
+        reply(&mut raft, 3, true, 4);
+        assert_eq!(raft.match_index(id(3)), Some(LogIndex::new(4)));
+    }
+
+    fn indexes_of(entries: &[Entry]) -> Vec<u64> {
+        entries.iter().map(|e| e.index.get()).collect()
+    }
+
+    #[test]
+    fn a_follower_installs_a_snapshot_past_its_log_and_appends_after_it() {
+        let mut raft = node(1, &[1, 1], 2);
+        let reply = install(&mut raft, 2, snapshot_at(5, 2));
+        assert_eq!(reply.term, Term::new(2));
+        assert_eq!(reply.match_index, LogIndex::new(5));
+        assert_eq!(raft.leader(), Some(id(2)));
+        assert_eq!(raft.snapshot().unwrap(), Some(snapshot_at(5, 2)));
+        assert_eq!(raft.commit_index(), LogIndex::new(5));
+        assert_eq!(raft.last_applied(), LogIndex::new(5));
+        assert!(indexes(&raft).is_empty(), "the old log disagreed");
+
+        let ok = append(&mut raft, 2, (5, 2), vec![entry(6, 2)], 6);
+        assert!(ok.success);
+        assert_eq!(indexes(&raft), [6]);
+        assert_eq!(raft.applied(), &[entry(6, 2)]);
+        assert_eq!(raft.last_applied(), LogIndex::new(6));
+    }
+
+    #[test]
+    fn a_snapshot_that_agrees_with_the_log_keeps_the_tail() {
+        let mut raft = node(2, &[1, 1, 2, 2], 2);
+        install(&mut raft, 2, snapshot_at(2, 1));
+        assert_eq!(indexes(&raft), [3, 4]);
+        assert_eq!(raft.commit_index(), LogIndex::new(2));
+        let reply = append(&mut raft, 2, (4, 2), vec![], 4);
+        assert!(reply.success);
+        assert_eq!(raft.last_applied(), LogIndex::new(4));
+        assert_eq!(indexes_of(raft.applied()), [3, 4]);
+    }
+
+    #[test]
+    fn stale_duplicate_and_old_term_snapshots_change_nothing() {
+        let mut raft = node(3, &[1, 1, 2], 2);
+        let refused = install(&mut raft, 2, snapshot_at(9, 2));
+        assert_eq!(refused.term, Term::new(3));
+        assert_eq!(refused.match_index, LogIndex::ZERO);
+        assert_eq!(raft.snapshot().unwrap(), None);
+        assert_eq!(raft.leader(), None);
+
+        install(&mut raft, 3, snapshot_at(5, 3));
+        let duplicate = install(&mut raft, 3, snapshot_at(5, 3));
+        assert_eq!(duplicate.match_index, LogIndex::new(5));
+        let older = install(&mut raft, 3, snapshot_at(4, 3));
+        assert_eq!(older.match_index, LogIndex::new(4));
+        assert_eq!(raft.snapshot().unwrap(), Some(snapshot_at(5, 3)));
+        assert_eq!(raft.commit_index(), LogIndex::new(5));
+
+        let mut raft = node(1, &[], 2);
+        append(&mut raft, 1, (0, 0), vec![entry(1, 1), entry(2, 1)], 2);
+        let covered = install(&mut raft, 1, snapshot_at(2, 1));
+        assert_eq!(covered.match_index, LogIndex::new(2));
+        assert_eq!(raft.snapshot().unwrap(), None, "already committed that far");
+        assert_eq!(indexes_of(raft.applied()), [1, 2]);
+    }
+
+    #[test]
+    fn appends_that_start_inside_the_snapshot_skip_ahead_to_it() {
+        let mut raft = node(2, &[], 2);
+        install(&mut raft, 2, snapshot_at(5, 2));
+        let late = append(&mut raft, 2, (2, 1), vec![entry(3, 1)], 3);
+        assert!(late.success);
+        assert_eq!(late.match_index, LogIndex::new(3));
+        assert!(indexes(&raft).is_empty());
+
+        let overlap = vec![entry(4, 2), entry(5, 2), entry(6, 2)];
+        let reply = append(&mut raft, 2, (3, 1), overlap, 6);
+        assert!(reply.success);
+        assert_eq!(reply.match_index, LogIndex::new(6));
+        assert_eq!(indexes(&raft), [6]);
+        assert_eq!(raft.commit_index(), LogIndex::new(6));
+    }
+
+    #[test]
+    fn a_vote_after_compaction_compares_against_the_snapshot_term() {
+        let mut raft = node(2, &[], 2);
+        install(&mut raft, 2, snapshot_at(5, 2));
+        let ask = |raft: &mut Raft<MemStorage>, index: u64, term: u64| {
+            let request = RequestVote {
+                term: Term::new(3),
+                candidate: id(3),
+                last_log_index: LogIndex::new(index),
+                last_log_term: Term::new(term),
+            };
+            let out = raft
+                .handle(Message {
+                    from: id(3),
+                    to: id(1),
+                    payload: RaftMessage::RequestVote(request),
+                })
+                .unwrap();
+            matches!(
+                out.as_slice(),
+                [Message {
+                    payload: RaftMessage::RequestVoteReply(RequestVoteReply { granted: true, .. }),
+                    ..
+                }]
+            )
+        };
+        assert!(!ask(&mut raft, 4, 2), "shorter log in the same term");
+        assert!(!ask(&mut raft, 9, 1), "older last term");
+        assert!(ask(&mut raft, 5, 2), "as fresh as the snapshot");
     }
 }

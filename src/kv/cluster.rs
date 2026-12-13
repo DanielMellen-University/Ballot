@@ -6,7 +6,7 @@ use std::path::Path;
 
 use super::{Answer, KvStore};
 use crate::log::{ClientOp, Command, RequestId};
-use crate::raft::{ProposeError, RaftCluster, RaftMessage};
+use crate::raft::{CompactError, ProposeError, Raft, RaftCluster, RaftMessage};
 use crate::sim_network::SimNetwork;
 use crate::storage::{DiskStorage, Durability, MemStorage, Reopen, Storage, StorageError};
 use crate::types::{LogIndex, NodeId, Term};
@@ -31,6 +31,8 @@ pub enum KvError {
     TimedOut { id: RequestId },
     /// The node could not write its log.
     Storage(StorageError),
+    /// The node could not save a snapshot.
+    Compact(CompactError),
 }
 
 impl fmt::Display for KvError {
@@ -43,6 +45,7 @@ impl fmt::Display for KvError {
             Self::Unavailable { node } => write!(f, "{node} is unavailable"),
             Self::TimedOut { id } => write!(f, "request {id} timed out"),
             Self::Storage(err) => write!(f, "storage failed: {err}"),
+            Self::Compact(err) => write!(f, "snapshot failed: {err}"),
         }
     }
 }
@@ -85,12 +88,15 @@ pub enum Poll {
 /// A [`RaftCluster`] with a [`KvStore`] on every node. Each tick runs Raft,
 /// then every live node applies what it newly committed.
 ///
-/// The store is rebuilt from the log, not saved: a node that starts or
-/// restarts begins with an empty store and replays the committed log once
-/// it learns the commit index from a leader.
+/// The store is saved only in snapshots. A node that starts or restarts
+/// loads its latest snapshot, or starts empty without one, and replays the
+/// committed entries after it once it learns the commit index from a
+/// leader. A follower that installs a snapshot from the leader swaps its
+/// store for the one in the snapshot.
 pub struct KvCluster<S: Storage = MemStorage> {
     raft: RaftCluster<S>,
     stores: BTreeMap<NodeId, KvStore>,
+    snapshot_threshold: Option<u64>,
 }
 
 impl KvCluster {
@@ -116,14 +122,71 @@ impl KvCluster<DiskStorage> {
 }
 
 impl<S: Reopen> KvCluster<S> {
-    /// An empty store on every node of `raft`.
+    /// A store on every node of `raft`, loaded from the node's snapshot
+    /// when it has one.
     pub fn from_raft(raft: RaftCluster<S>) -> Self {
-        let stores = raft
-            .nodes()
-            .iter()
-            .map(|n| (n.id(), KvStore::new()))
-            .collect();
-        Self { raft, stores }
+        let stores = raft.nodes().iter().map(|n| (n.id(), restored(n))).collect();
+        Self {
+            raft,
+            stores,
+            snapshot_threshold: None,
+        }
+    }
+
+    /// Snapshot a node once it has applied `entries` entries past its last
+    /// snapshot, or never with `None`. Checked at the start of each tick,
+    /// so what a node applied on one tick can still be read from
+    /// [`Raft::applied`] until the next tick starts.
+    ///
+    /// # Panics
+    ///
+    /// If `entries` is zero.
+    pub fn set_snapshot_threshold(&mut self, entries: Option<u64>) {
+        assert_ne!(entries, Some(0), "a snapshot needs at least one entry");
+        self.snapshot_threshold = entries;
+    }
+
+    /// Snapshot everything `id` has applied and trim its log up to there.
+    /// Returns the snapshot's last index, or `None` when nothing was
+    /// applied since the last snapshot.
+    pub fn take_snapshot(&mut self, id: NodeId) -> Result<Option<LogIndex>, KvError> {
+        let (Some(node), Some(store)) = (self.raft.node(id), self.stores.get(&id)) else {
+            return Err(KvError::Unavailable { node: id });
+        };
+        if self.raft.is_down(id) {
+            return Err(KvError::Unavailable { node: id });
+        }
+        let index = store.last_applied();
+        if index <= node.snapshot_index() {
+            return Ok(None);
+        }
+        let term = node.term_at(index).map_err(KvError::Storage)?;
+        let snapshot = store.snapshot(term);
+        self.raft
+            .node_mut(id)
+            .expect("node exists")
+            .compact(snapshot)
+            .map_err(KvError::Compact)?;
+        Ok(Some(index))
+    }
+
+    fn snapshot_due(&mut self) {
+        let Some(threshold) = self.snapshot_threshold else {
+            return;
+        };
+        for id in self.ids() {
+            if self.raft.is_down(id) {
+                continue;
+            }
+            let base = self.raft.node(id).expect("node exists").snapshot_index();
+            let since = self.stores[&id]
+                .last_applied()
+                .get()
+                .saturating_sub(base.get());
+            if since >= threshold {
+                self.take_snapshot(id).expect("save snapshot");
+            }
+        }
     }
 
     /// The Raft nodes underneath, for reading roles, logs and terms.
@@ -160,19 +223,23 @@ impl<S: Reopen> KvCluster<S> {
         self.raft.crash(id);
     }
 
-    /// Bring a crashed node back. Raft keeps its log but forgets what it
-    /// applied, so the store starts empty and replays the committed log.
+    /// Bring a crashed node back. Raft keeps its snapshot and log but
+    /// forgets what it applied past the snapshot, so the store is loaded
+    /// from the snapshot and replays the committed entries after it.
     pub fn restart(&mut self, id: NodeId) {
         if !self.raft.is_down(id) {
             return;
         }
         self.raft.restart(id);
-        if let Some(store) = self.stores.get_mut(&id) {
-            *store = KvStore::new();
-        }
+        let Some(node) = self.raft.node(id) else {
+            return;
+        };
+        let store = restored(node);
+        self.stores.insert(id, store);
     }
 
     pub fn tick(&mut self) {
+        self.snapshot_due();
         self.raft.tick();
         self.apply_committed();
     }
@@ -211,13 +278,16 @@ impl<S: Reopen> KvCluster<S> {
         if store.last_applied() < ticket.index {
             return Poll::Pending;
         }
-        let applied = &node.applied()[ticket.index.get() as usize - 1];
-        if applied.term != ticket.term {
+        if let Some(applied) = node.applied_entry(ticket.index)
+            && applied.term != ticket.term
+        {
             // Same index, different term: a newer leader replaced it.
             return Poll::Lost;
         }
         // The client waits for this answer before it sends anything newer,
-        // so the session still holds it.
+        // so the session still holds it if the request was applied. That
+        // also covers an entry a snapshot has folded away, whose term is
+        // gone: a session without this answer means it was replaced.
         match store.answer(ticket.id) {
             Some(answer) => Poll::Done(answer.clone()),
             None => Poll::Lost,
@@ -230,8 +300,20 @@ impl<S: Reopen> KvCluster<S> {
                 continue;
             }
             let store = self.stores.get_mut(&node.id()).expect("store per node");
+            if store.last_applied() < node.snapshot_index() {
+                // The node installed a snapshot from the leader.
+                *store = restored(node);
+            }
             store.catch_up(node.applied());
         }
+    }
+}
+
+/// The store a node starts from: its snapshot, or empty without one.
+fn restored<S: Storage>(node: &Raft<S>) -> KvStore {
+    match node.snapshot().expect("read snapshot") {
+        Some(snapshot) => KvStore::restore(&snapshot).expect("snapshot holds a KV store"),
+        None => KvStore::new(),
     }
 }
 
@@ -363,6 +445,100 @@ mod tests {
         assert_eq!(
             store.last_applied(),
             cluster.raft().node(follower).unwrap().last_applied()
+        );
+    }
+
+    /// Commit `n` puts from client 1, numbered from `first`.
+    fn puts(cluster: &mut KvCluster, leader: NodeId, first: u64, n: u64) -> Vec<Ticket> {
+        (first..first + n)
+            .map(|seq| {
+                let request = put(1, seq, &format!("k{}", seq % 3), &seq.to_string());
+                let ticket = cluster.submit(leader, request).unwrap();
+                assert!(matches!(wait(cluster, &ticket, 50), Poll::Done(_)));
+                ticket
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_snapshot_trims_the_log_and_the_store_keeps_serving() {
+        let mut cluster = KvCluster::new(3, 5);
+        let leader = elect(&mut cluster);
+        let tickets = puts(&mut cluster, leader, 1, 6);
+        let before = cluster.store(leader).unwrap().clone();
+        let index = cluster.take_snapshot(leader).unwrap().expect("new entries");
+        assert_eq!(index, before.last_applied());
+        assert_eq!(cluster.take_snapshot(leader), Ok(None), "nothing new");
+        let node = cluster.raft().node(leader).unwrap();
+        assert_eq!(node.snapshot_index(), index);
+        assert!(node.log().unwrap().is_empty());
+        assert_eq!(cluster.store(leader).unwrap(), &before);
+
+        // A folded ticket still answers from the session, and a retry of
+        // the latest request is applied once with its first answer.
+        assert_eq!(cluster.poll(&tickets[5]), Poll::Done(Some(b"3".to_vec())));
+        let retry = cluster.submit(leader, put(1, 6, "k0", "again")).unwrap();
+        assert_eq!(
+            wait(&mut cluster, &retry, 50),
+            Poll::Done(Some(b"3".to_vec()))
+        );
+        assert_eq!(cluster.store(leader).unwrap().get(b"k0"), Some(&b"6"[..]));
+        puts(&mut cluster, leader, 7, 2);
+        assert_eq!(cluster.store(leader).unwrap().get(b"k1"), Some(&b"7"[..]));
+    }
+
+    #[test]
+    fn a_threshold_keeps_every_log_short() {
+        let mut cluster = KvCluster::new(3, 6);
+        cluster.set_snapshot_threshold(Some(4));
+        let leader = elect(&mut cluster);
+        puts(&mut cluster, leader, 1, 30);
+        for _ in 0..10 {
+            cluster.tick();
+        }
+        for node in cluster.raft().nodes() {
+            assert!(node.snapshot_index() > LogIndex::new(20), "{}", node.id());
+            assert!(node.log().unwrap().len() < 8, "{} trims its log", node.id());
+            let store = cluster.store(node.id()).unwrap();
+            assert_eq!(store.get(b"k0"), Some(&b"30"[..]));
+            assert_eq!(store.last_seq(crate::log::ClientId::new(1)), 30);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "at least one entry")]
+    fn a_zero_threshold_panics() {
+        KvCluster::new(1, 1).set_snapshot_threshold(Some(0));
+    }
+
+    #[test]
+    fn a_restarted_node_loads_its_snapshot_before_any_tick() {
+        let mut cluster = KvCluster::new(3, 8);
+        let leader = elect(&mut cluster);
+        puts(&mut cluster, leader, 1, 5);
+        for _ in 0..10 {
+            cluster.tick();
+        }
+        let follower = cluster.ids().into_iter().find(|&n| n != leader).unwrap();
+        let index = cluster.take_snapshot(follower).unwrap().unwrap();
+        let before = cluster.store(follower).unwrap().clone();
+        assert_eq!(before.last_applied(), index);
+        cluster.crash(follower);
+        assert_eq!(
+            cluster.take_snapshot(follower),
+            Err(KvError::Unavailable { node: follower })
+        );
+        cluster.restart(follower);
+        assert_eq!(cluster.store(follower).unwrap(), &before);
+        puts(&mut cluster, leader, 6, 1);
+        for _ in 0..10 {
+            cluster.tick();
+        }
+        let store = cluster.store(follower).unwrap();
+        assert_eq!(store.get(b"k0"), Some(&b"6"[..]));
+        assert_eq!(
+            store.last_applied(),
+            cluster.store(leader).unwrap().last_applied()
         );
     }
 }
