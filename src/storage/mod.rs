@@ -6,9 +6,12 @@
 //! which backend it runs on. [`MemStorage`] keeps everything in memory for
 //! tests. Bedrock will implement the same trait later.
 
+mod codec;
+mod disk;
 mod error;
 mod memory;
 
+pub use disk::{DiskStorage, Durability};
 pub use error::StorageError;
 pub use memory::MemStorage;
 
