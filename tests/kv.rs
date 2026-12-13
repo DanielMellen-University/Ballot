@@ -1,11 +1,15 @@
 use std::collections::BTreeMap;
 
+mod common;
+
 use ballot::{
     consensus::Role,
     kv::{KvClient, KvCluster, KvError, KvRequest, Poll, Ticket},
     log::{ClientId, ClientOp, Command, RequestId},
+    storage::{Durability, Reopen},
     types::NodeId,
 };
+use common::TempDir;
 
 fn client(n: u64, nodes: Vec<NodeId>) -> KvClient {
     KvClient::new(ClientId::new(n), nodes)
@@ -376,7 +380,7 @@ struct RaftChecker {
 }
 
 impl RaftChecker {
-    fn check(&mut self, cluster: &KvCluster, full: bool) {
+    fn check<S: Reopen>(&mut self, cluster: &KvCluster<S>, full: bool) {
         let raft = cluster.raft();
         for node in raft.nodes() {
             // A committed entry never changes, and all nodes agree on it.
@@ -489,15 +493,35 @@ fn check_linearizable(calls: &[Call], log: &[ballot::log::Entry]) -> BTreeMap<Ve
     model
 }
 
-fn workload(size: usize, seed: u64) {
-    let ctx = format!("size {size} seed {seed}");
-    let mut cluster = KvCluster::new(size, seed);
-    let ids = cluster.ids();
-    let mut rng = seed ^ 0x6b76;
-    let mut raft = RaftChecker::default();
+fn faults<S: Reopen>(cluster: &mut KvCluster<S>) {
     assert!(cluster.net_mut().set_drop_per_thousand(80));
     assert!(cluster.net_mut().set_delay_range(0, 3));
     cluster.net_mut().set_reorder_same_tick(true);
+}
+
+fn workload(size: usize, seed: u64) {
+    run_workload(KvCluster::new(size, seed), size, seed, None);
+}
+
+/// Runs the workload on disk. Every 300 ticks the whole cluster is
+/// dropped and opened again from its directories, as if every process
+/// died at once.
+fn disk_workload(size: usize, seed: u64) {
+    let dir = TempDir::new("kv-workload");
+    let open = |seed| {
+        KvCluster::on_disk(dir.path(), size, seed, Durability::Buffered).expect("open cluster")
+    };
+    run_workload(open(seed), size, seed, Some(&open));
+}
+
+type Reboot<'a, S> = Option<&'a dyn Fn(u64) -> KvCluster<S>>;
+
+fn run_workload<S: Reopen>(mut cluster: KvCluster<S>, size: usize, seed: u64, reboot: Reboot<S>) {
+    let ctx = format!("size {size} seed {seed}");
+    let ids = cluster.ids();
+    let mut rng = seed ^ 0x6b76;
+    let mut raft = RaftChecker::default();
+    faults(&mut cluster);
     let mut clients: Vec<KvClient> = (0..4u64)
         .map(|n| {
             let order = (0..size).map(|k| ids[(k + n as usize) % size]).collect();
@@ -509,7 +533,7 @@ fn workload(size: usize, seed: u64) {
     let keys: [&[u8]; 3] = [b"a", b"b", b"c"];
 
     let mut run =
-        |cluster: &mut KvCluster, raft: &mut RaftChecker, t: u64, rng: &mut u64, start: bool| {
+        |cluster: &mut KvCluster<S>, raft: &mut RaftChecker, t: u64, rng: &mut u64, start: bool| {
             for (c, kv) in clients.iter_mut().enumerate() {
                 if start && open[c].is_none() && next(rng).is_multiple_of(3) {
                     let key = keys[next(rng) as usize % keys.len()].to_vec();
@@ -569,6 +593,13 @@ fn workload(size: usize, seed: u64) {
                 _ => cluster.crash(pick),
             }
         }
+        if let Some(reboot) = reboot
+            && t % 300 == 250
+        {
+            drop(cluster);
+            cluster = reboot(seed ^ t);
+            faults(&mut cluster);
+        }
         if t % 100 == 50 && next(&mut rng).is_multiple_of(2) {
             // Sometimes take down whoever leads right now.
             if let Some(leader) = cluster.leader() {
@@ -623,6 +654,16 @@ fn three_node_workloads_stay_linearizable_under_faults() {
 fn five_node_workloads_stay_linearizable_under_faults() {
     for seed in 0u64..15 {
         workload(5, seed.wrapping_mul(0x2545_f491).wrapping_add(7));
+    }
+}
+
+#[test]
+fn disk_workloads_stay_linearizable_across_full_restarts() {
+    for seed in 0..4 {
+        disk_workload(3, seed);
+    }
+    for seed in 0u64..3 {
+        disk_workload(5, seed.wrapping_mul(0x2545_f491).wrapping_add(5));
     }
 }
 
