@@ -130,12 +130,13 @@ impl KvStore {
     }
 
     /// Applies every entry in `log` past the last applied index. `log` is
-    /// the committed log from index 1, as [`crate::raft::Raft::applied`]
-    /// returns it.
+    /// a run of committed entries in order, as [`crate::raft::Raft::applied`]
+    /// returns it, and must not start past the next entry this store needs.
     pub fn catch_up(&mut self, log: &[Entry]) {
-        let start = self.last_applied.get() as usize;
-        for entry in log.iter().skip(start) {
-            self.apply(entry);
+        for entry in log {
+            if entry.index > self.last_applied {
+                self.apply(entry);
+            }
         }
     }
 
@@ -283,6 +284,26 @@ mod tests {
         assert_eq!(pairs, [(&b"b"[..], &b"2"[..])]);
         assert_eq!(store.last_applied(), LogIndex::new(4));
         assert_eq!(store.last_seq(ClientId::new(1)), 0);
+    }
+
+    #[test]
+    fn catching_up_from_a_tail_skips_what_is_already_applied() {
+        let log: Vec<Entry> = (1..=5)
+            .map(|i| Entry::new(LogIndex::new(i), Term::new(1), Command::Noop))
+            .collect();
+        let mut store = KvStore::new();
+        store.catch_up(&log[..3]);
+        store.catch_up(&log[1..]);
+        assert_eq!(store.last_applied(), LogIndex::new(5));
+    }
+
+    #[test]
+    #[should_panic(expected = "log order")]
+    fn catching_up_from_a_tail_with_a_gap_panics() {
+        let log: Vec<Entry> = (3..=4)
+            .map(|i| Entry::new(LogIndex::new(i), Term::new(1), Command::Noop))
+            .collect();
+        KvStore::new().catch_up(&log);
     }
 
     #[test]
