@@ -375,8 +375,15 @@ fn reads_during_a_minority_partition_see_every_finished_write() {
 struct RaftChecker {
     /// First node seen leading each term.
     leaders: BTreeMap<u64, NodeId>,
-    /// Longest committed prefix seen so far.
+    /// Longest committed prefix seen so far; `committed[i]` is index i + 1.
+    /// Nodes only show what they applied since their snapshot, so this is
+    /// pieced together from every node after every tick.
     committed: Vec<ballot::log::Entry>,
+    /// Last applied index seen per node, to spot installed snapshots.
+    applied: BTreeMap<NodeId, u64>,
+    /// Times a node's snapshot jumped past everything it had applied,
+    /// which only an InstallSnapshot from the leader does.
+    installs: usize,
 }
 
 impl RaftChecker {
@@ -384,16 +391,27 @@ impl RaftChecker {
         let raft = cluster.raft();
         for node in raft.nodes() {
             // A committed entry never changes, and all nodes agree on it.
-            let applied = node.applied();
-            let common = applied.len().min(self.committed.len());
-            assert_eq!(
-                applied[..common],
-                self.committed[..common],
-                "{} changed a committed entry",
-                node.id()
-            );
-            if applied.len() > self.committed.len() {
-                self.committed = applied.to_vec();
+            for entry in node.applied() {
+                let position = entry.index.get() as usize - 1;
+                match self.committed.get(position) {
+                    Some(seen) => {
+                        assert_eq!(seen, entry, "{} changed a committed entry", node.id())
+                    }
+                    None => {
+                        assert_eq!(
+                            position,
+                            self.committed.len(),
+                            "{} applied past entries no node showed",
+                            node.id()
+                        );
+                        self.committed.push(entry.clone());
+                    }
+                }
+            }
+            assert!(node.snapshot_index() <= node.commit_index());
+            let seen = self.applied.insert(node.id(), node.last_applied().get());
+            if seen.is_some_and(|seen| node.snapshot_index().get() > seen) {
+                self.installs += 1;
             }
             if !cluster.is_down(node.id()) {
                 let store = cluster.store(node.id()).unwrap();
@@ -407,13 +425,38 @@ impl RaftChecker {
         if !full {
             return;
         }
-        // Log matching: equal index and term means equal prefixes.
-        let logs: Vec<_> = raft.nodes().iter().map(|n| n.log().unwrap()).collect();
+        // A snapshot only holds committed entries.
+        for node in raft.nodes() {
+            let index = node.snapshot_index().get() as usize;
+            if let (Some(snapshot), Some(entry)) = (
+                node.snapshot().unwrap(),
+                self.committed.get(index.wrapping_sub(1)),
+            ) {
+                assert_eq!(snapshot.meta.last_term, entry.term, "{}", node.id());
+            }
+        }
+        // Log matching: equal index and term means equal entries before it.
+        // Logs start after each node's own snapshot, so compare by index.
+        let logs: Vec<BTreeMap<u64, ballot::log::Entry>> = raft
+            .nodes()
+            .iter()
+            .map(|n| {
+                let log = n.log().unwrap();
+                log.into_iter().map(|e| (e.index.get(), e)).collect()
+            })
+            .collect();
         for (a, left) in logs.iter().enumerate() {
             for right in &logs[a + 1..] {
-                let common = left.len().min(right.len());
-                if let Some(k) = (0..common).rev().find(|&k| left[k].term == right[k].term) {
-                    assert_eq!(left[..=k], right[..=k], "logs share a term, not a prefix");
+                let shared = left
+                    .iter()
+                    .rev()
+                    .find(|(k, e)| right.get(k).is_some_and(|r| r.term == e.term));
+                if let Some((&k, _)) = shared {
+                    for (index, entry) in left.range(..=k) {
+                        if let Some(other) = right.get(index) {
+                            assert_eq!(entry, other, "logs share a term, not a prefix");
+                        }
+                    }
                 }
             }
         }
@@ -500,28 +543,39 @@ fn faults<S: Reopen>(cluster: &mut KvCluster<S>) {
 }
 
 fn workload(size: usize, seed: u64) {
-    run_workload(KvCluster::new(size, seed), size, seed, None);
+    let installs = run_workload(KvCluster::new(size, seed), size, seed, None, None);
+    assert_eq!(installs, 0, "no snapshots without a threshold");
 }
 
 /// Runs the workload on disk. Every 300 ticks the whole cluster is
 /// dropped and opened again from its directories, as if every process
 /// died at once.
-fn disk_workload(size: usize, seed: u64) {
+fn disk_workload(size: usize, seed: u64, snapshots: Option<u64>) -> usize {
     let dir = TempDir::new("kv-workload");
     let open = |seed| {
         KvCluster::on_disk(dir.path(), size, seed, Durability::Buffered).expect("open cluster")
     };
-    run_workload(open(seed), size, seed, Some(&open));
+    run_workload(open(seed), size, seed, snapshots, Some(&open))
 }
 
 type Reboot<'a, S> = Option<&'a dyn Fn(u64) -> KvCluster<S>>;
 
-fn run_workload<S: Reopen>(mut cluster: KvCluster<S>, size: usize, seed: u64, reboot: Reboot<S>) {
-    let ctx = format!("size {size} seed {seed}");
+/// Runs a random multi-client workload with drops, delay, reordering,
+/// partitions, crashes and restarts. With `snapshots` set every node
+/// snapshots after that many applied entries.
+fn run_workload<S: Reopen>(
+    mut cluster: KvCluster<S>,
+    size: usize,
+    seed: u64,
+    snapshots: Option<u64>,
+    reboot: Reboot<S>,
+) -> usize {
+    let ctx = format!("size {size} seed {seed} snapshots {snapshots:?}");
     let ids = cluster.ids();
     let mut rng = seed ^ 0x6b76;
     let mut raft = RaftChecker::default();
     faults(&mut cluster);
+    cluster.set_snapshot_threshold(snapshots);
     let mut clients: Vec<KvClient> = (0..4u64)
         .map(|n| {
             let order = (0..size).map(|k| ids[(k + n as usize) % size]).collect();
@@ -599,6 +653,7 @@ fn run_workload<S: Reopen>(mut cluster: KvCluster<S>, size: usize, seed: u64, re
             drop(cluster);
             cluster = reboot(seed ^ t);
             faults(&mut cluster);
+            cluster.set_snapshot_threshold(snapshots);
         }
         if t % 100 == 50 && next(&mut rng).is_multiple_of(2) {
             // Sometimes take down whoever leads right now.
@@ -629,9 +684,18 @@ fn run_workload<S: Reopen>(mut cluster: KvCluster<S>, size: usize, seed: u64, re
     let answered = calls.iter().filter(|c| c.answered.is_some()).count();
     assert_eq!(answered, calls.len(), "{ctx}");
     assert!(calls.len() > 100, "{ctx}: only {} calls ran", calls.len());
-    let leader = cluster.leader().expect("a leader after healing");
-    let log = cluster.raft().node(leader).unwrap().applied().to_vec();
-    let model = check_linearizable(&calls, &log);
+    assert!(cluster.leader().is_some(), "{ctx}: a leader after healing");
+    if snapshots.is_some() {
+        let compacted = ids
+            .iter()
+            .filter(|&&n| cluster.raft().node(n).unwrap().snapshot_index().get() > 0)
+            .count();
+        assert_eq!(
+            compacted, size,
+            "{ctx}: every node took or installed a snapshot"
+        );
+    }
+    let model = check_linearizable(&calls, &raft.committed);
     for node in &ids {
         let store = cluster.store(*node).unwrap();
         let pairs: Vec<(Vec<u8>, Vec<u8>)> = store
@@ -641,6 +705,7 @@ fn run_workload<S: Reopen>(mut cluster: KvCluster<S>, size: usize, seed: u64, re
         let want: Vec<(Vec<u8>, Vec<u8>)> = model.clone().into_iter().collect();
         assert_eq!(pairs, want, "{ctx}: {node} matches the reference map");
     }
+    raft.installs
 }
 
 #[test]
@@ -660,11 +725,41 @@ fn five_node_workloads_stay_linearizable_under_faults() {
 #[test]
 fn disk_workloads_stay_linearizable_across_full_restarts() {
     for seed in 0..4 {
-        disk_workload(3, seed);
+        assert_eq!(disk_workload(3, seed, None), 0);
     }
     for seed in 0u64..3 {
-        disk_workload(5, seed.wrapping_mul(0x2545_f491).wrapping_add(5));
+        let seed = seed.wrapping_mul(0x2545_f491).wrapping_add(5);
+        assert_eq!(disk_workload(5, seed, None), 0);
     }
+}
+
+#[test]
+fn workloads_with_aggressive_snapshots_stay_linearizable_under_faults() {
+    let mut installs = 0;
+    for seed in 0..12 {
+        let threshold = [1, 2, 3, 5, 8][seed as usize % 5];
+        let cluster = KvCluster::new(3, seed + 300);
+        installs += run_workload(cluster, 3, seed + 300, Some(threshold), None);
+    }
+    for seed in 0u64..8 {
+        let seed = seed.wrapping_mul(0x2545_f491).wrapping_add(301);
+        let threshold = 1 + seed % 4;
+        installs += run_workload(KvCluster::new(5, seed), 5, seed, Some(threshold), None);
+    }
+    assert!(installs >= 20, "lagging followers install snapshots");
+}
+
+#[test]
+fn disk_workloads_with_snapshots_stay_linearizable_across_full_restarts() {
+    let mut installs = 0;
+    for seed in 0..3 {
+        installs += disk_workload(3, seed + 400, Some(2 + seed));
+    }
+    for seed in 0u64..2 {
+        let seed = seed.wrapping_mul(0x2545_f491).wrapping_add(401);
+        installs += disk_workload(5, seed, Some(3));
+    }
+    assert!(installs >= 5, "lagging followers install snapshots");
 }
 
 #[test]
