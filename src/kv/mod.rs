@@ -6,6 +6,7 @@
 //! twice (a retry after a timeout or a leader change) is applied once and
 //! the retry gets the first answer back.
 
+mod cluster;
 mod snapshot;
 
 use std::collections::BTreeMap;
@@ -13,6 +14,7 @@ use std::collections::BTreeMap;
 use crate::log::{ClientId, ClientOp, Command, Entry, RequestId};
 use crate::types::LogIndex;
 
+pub use cluster::{KvCluster, KvError, KvRequest, Poll, Ticket};
 pub use snapshot::SnapshotError;
 
 /// The answer to a client request: the value read for a get, or the value
