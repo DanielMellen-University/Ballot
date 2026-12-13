@@ -4,7 +4,8 @@
 //! voted for, the log, the latest snapshot and the key-value data. This
 //! module puts all of that behind one trait so the node code never knows
 //! which backend it runs on. [`MemStorage`] keeps everything in memory for
-//! tests. Bedrock will implement the same trait later.
+//! tests, and [`DiskStorage`] keeps it in files so a node can restart from
+//! them. Bedrock will implement the same trait later.
 
 mod codec;
 mod disk;
@@ -105,4 +106,29 @@ pub trait Storage {
     /// Replaces all key-value data with `pairs`. Used when a node installs
     /// a snapshot.
     fn kv_replace(&mut self, pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Result<()>;
+}
+
+/// A backend a crashed node can be brought back from.
+pub trait Reopen: Storage + Sized {
+    /// Gives back the store as a restarted process would find it.
+    fn reopen(self) -> Result<Self>;
+}
+
+/// Memory is never lost in the simulator: a crashed node keeps its store
+/// and a restart reads it back.
+impl Reopen for MemStorage {
+    fn reopen(self) -> Result<Self> {
+        Ok(self)
+    }
+}
+
+/// Closes the files and opens the directory again, the way a new process
+/// would. Anything not written through a storage call is gone.
+impl Reopen for DiskStorage {
+    fn reopen(self) -> Result<Self> {
+        let dir = self.dir().to_path_buf();
+        let durability = self.durability();
+        drop(self);
+        DiskStorage::open_with(dir, durability)
+    }
 }

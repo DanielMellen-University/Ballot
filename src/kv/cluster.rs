@@ -2,12 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::Path;
 
 use super::{Answer, KvStore};
 use crate::log::{ClientOp, Command, RequestId};
 use crate::raft::{ProposeError, RaftCluster, RaftMessage};
 use crate::sim_network::SimNetwork;
-use crate::storage::StorageError;
+use crate::storage::{DiskStorage, Durability, MemStorage, Reopen, Storage, StorageError};
 use crate::types::{LogIndex, NodeId, Term};
 
 /// One client request: who sent it, its sequence number and what it asks.
@@ -83,15 +84,40 @@ pub enum Poll {
 
 /// A [`RaftCluster`] with a [`KvStore`] on every node. Each tick runs Raft,
 /// then every live node applies what it newly committed.
-pub struct KvCluster {
-    raft: RaftCluster,
+///
+/// The store is rebuilt from the log, not saved: a node that starts or
+/// restarts begins with an empty store and replays the committed log once
+/// it learns the commit index from a leader.
+pub struct KvCluster<S: Storage = MemStorage> {
+    raft: RaftCluster<S>,
     stores: BTreeMap<NodeId, KvStore>,
 }
 
 impl KvCluster {
-    /// Nodes `1..=size` on a network seeded with `seed`.
+    /// Nodes `1..=size` on memory storage and a network seeded with `seed`.
     pub fn new(size: usize, seed: u64) -> Self {
-        let raft = RaftCluster::new(size, seed);
+        Self::from_raft(RaftCluster::new(size, seed))
+    }
+}
+
+impl KvCluster<DiskStorage> {
+    /// Nodes `1..=size` keeping their Raft state in `dir/n<id>`. Calling
+    /// this again on the same `dir` restarts the whole cluster from disk.
+    pub fn on_disk(
+        dir: impl AsRef<Path>,
+        size: usize,
+        seed: u64,
+        durability: Durability,
+    ) -> Result<Self, StorageError> {
+        Ok(Self::from_raft(RaftCluster::on_disk(
+            dir, size, seed, durability,
+        )?))
+    }
+}
+
+impl<S: Reopen> KvCluster<S> {
+    /// An empty store on every node of `raft`.
+    pub fn from_raft(raft: RaftCluster<S>) -> Self {
         let stores = raft
             .nodes()
             .iter()
@@ -101,7 +127,7 @@ impl KvCluster {
     }
 
     /// The Raft nodes underneath, for reading roles, logs and terms.
-    pub fn raft(&self) -> &RaftCluster {
+    pub fn raft(&self) -> &RaftCluster<S> {
         &self.raft
     }
 
