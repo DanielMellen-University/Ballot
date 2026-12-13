@@ -142,8 +142,13 @@ impl KvClient {
                 Err(_) => self.target = next_after(&self.nodes, self.target, &flight.gave_up),
             }
         }
+        let Some(ticket) = flight.ticket else {
+            // Nobody else took it. The node given up on may lead again by
+            // now, so try it on the next step.
+            flight.gave_up.clear();
+            return None;
+        };
         // A single node may have answered already.
-        let ticket = flight.ticket?;
         match cluster.poll(&ticket) {
             Poll::Done(answer) => {
                 self.in_flight = None;
