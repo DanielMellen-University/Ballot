@@ -11,6 +11,10 @@
 //! with nothing new, so followers keep resetting their election timers and a
 //! healthy leader is never challenged.
 //!
+//! [`Raft::compact`] folds applied entries into a snapshot and trims the
+//! log. When a follower needs an entry the leader has already folded away,
+//! the leader sends its snapshot with InstallSnapshot instead.
+//!
 //! [`RaftCluster`] wires nodes through the simulated network, with crash
 //! and restart, for tests.
 
