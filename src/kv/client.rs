@@ -217,9 +217,8 @@ impl KvClient {
 /// skips everything.
 fn next_after(nodes: &[NodeId], current: NodeId, avoid: &BTreeSet<NodeId>) -> NodeId {
     let at = nodes.iter().position(|&n| n == current).unwrap_or(0);
-    let order = (1..=nodes.len()).map(|k| nodes[(at + k) % nodes.len()]);
-    order
-        .clone()
+    (1..=nodes.len())
+        .map(|k| nodes[(at + k) % nodes.len()])
         .find(|n| !avoid.contains(n))
         .unwrap_or(nodes[(at + 1) % nodes.len()])
 }
