@@ -732,6 +732,11 @@ fn run_workload<S: Reopen>(
     let answered = calls.iter().filter(|c| c.answered.is_some()).count();
     assert_eq!(answered, calls.len(), "{ctx}");
     assert!(calls.len() > 100, "{ctx}: only {} calls ran", calls.len());
+    let gets = calls
+        .iter()
+        .filter(|c| matches!(c.op, ClientOp::Get { .. }))
+        .count();
+    assert!(gets > 20, "{ctx}: only {gets} gets ran");
     assert!(cluster.leader().is_some(), "{ctx}: a leader after healing");
     if snapshots.is_some() {
         let compacted = ids
