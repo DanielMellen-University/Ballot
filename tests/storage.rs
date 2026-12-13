@@ -4,6 +4,8 @@
 //! all of them against one backend, so a new backend gets the same suite by
 //! adding one line.
 
+mod common;
+
 use ballot::log::{Command, Entry};
 use ballot::storage::{HardState, Snapshot, SnapshotMeta, Storage, StorageError};
 use ballot::types::{LogIndex, NodeId, Term};
@@ -295,11 +297,13 @@ fn store_works_behind_a_trait_object<S: Storage + 'static>(store: S) {
 }
 
 macro_rules! storage_suite {
-    ($backend:ident, $make:expr, [$($check:ident),* $(,)?]) => {
+    ($backend:ident, |$dir:ident| $make:expr, [$($check:ident),* $(,)?]) => {
         mod $backend {
             $(
                 #[test]
                 fn $check() {
+                    let temp = crate::common::TempDir::new(stringify!($check));
+                    let $dir = temp.path();
                     super::$check($make);
                 }
             )*
@@ -309,7 +313,35 @@ macro_rules! storage_suite {
 
 storage_suite!(
     memory,
-    ballot::storage::MemStorage::new(),
+    |_dir| ballot::storage::MemStorage::new(),
+    [
+        fresh_store_has_term_zero_and_no_vote,
+        saved_hard_state_reads_back,
+        fresh_store_has_an_empty_log,
+        appended_entries_read_back_in_order,
+        append_with_a_gap_is_rejected,
+        reading_past_the_end_is_an_error,
+        reading_index_zero_is_an_error,
+        term_at_reports_each_entry_term,
+        append_with_a_lower_term_is_rejected,
+        truncate_drops_the_tail_and_allows_new_entries,
+        truncate_at_the_end_changes_nothing,
+        fresh_store_has_no_snapshot,
+        snapshot_keeps_the_entries_after_it,
+        entries_inside_a_snapshot_are_compacted,
+        snapshot_past_the_log_clears_it,
+        snapshot_with_a_different_term_clears_the_log,
+        older_snapshot_is_rejected,
+        kv_put_get_and_delete,
+        kv_pairs_come_back_sorted,
+        kv_replace_drops_old_keys,
+        store_works_behind_a_trait_object,
+    ]
+);
+
+storage_suite!(
+    disk,
+    |dir| ballot::storage::DiskStorage::open(dir).unwrap(),
     [
         fresh_store_has_term_zero_and_no_vote,
         saved_hard_state_reads_back,
