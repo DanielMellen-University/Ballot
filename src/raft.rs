@@ -170,6 +170,11 @@ impl<S: Storage> Raft<S> {
         self.node.term()
     }
 
+    /// Who this node voted for in its current term, if anyone.
+    pub fn voted_for(&self) -> Option<NodeId> {
+        self.node.voted_for()
+    }
+
     /// Leader this node knows for its current term, if any.
     pub fn leader(&self) -> Option<NodeId> {
         self.leader
