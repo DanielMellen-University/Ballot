@@ -1,5 +1,7 @@
 //! A client that finds the leader, retries and never applies a write twice.
 
+use std::collections::BTreeSet;
+
 use super::Answer;
 use super::cluster::{KvCluster, KvError, KvRequest, Poll, Ticket};
 use crate::election::TIMEOUT_MAX;
@@ -16,6 +18,10 @@ struct InFlight {
     request: KvRequest,
     ticket: Option<Ticket>,
     waited: u64,
+    /// Nodes this request timed out on. Hints that point back at them are
+    /// ignored, so a follower that still trusts a cut-off leader cannot
+    /// send the client back there.
+    gave_up: BTreeSet<NodeId>,
 }
 
 /// One client of a [`KvCluster`].
@@ -89,6 +95,7 @@ impl KvClient {
             request: KvRequest { id, op },
             ticket: None,
             waited: 0,
+            gave_up: BTreeSet::new(),
         });
         id
     }
@@ -111,7 +118,11 @@ impl KvClient {
                         return None;
                     }
                     flight.ticket = None;
-                    self.target = next_after(&self.nodes, self.target);
+                    flight.gave_up.insert(self.target);
+                    if flight.gave_up.len() == self.nodes.len() {
+                        flight.gave_up.clear();
+                    }
+                    self.target = next_after(&self.nodes, self.target, &flight.gave_up);
                 }
             }
         }
@@ -125,8 +136,10 @@ impl KvClient {
                 }
                 Err(KvError::NotLeader {
                     leader_hint: Some(leader),
-                }) if leader != self.target => self.target = leader,
-                Err(_) => self.target = next_after(&self.nodes, self.target),
+                }) if leader != self.target && !flight.gave_up.contains(&leader) => {
+                    self.target = leader
+                }
+                Err(_) => self.target = next_after(&self.nodes, self.target, &flight.gave_up),
             }
         }
         // A single node may have answered already.
@@ -195,9 +208,15 @@ impl KvClient {
     }
 }
 
-fn next_after(nodes: &[NodeId], current: NodeId) -> NodeId {
+/// The node after `current` in `nodes`, skipping `avoid` unless that
+/// skips everything.
+fn next_after(nodes: &[NodeId], current: NodeId, avoid: &BTreeSet<NodeId>) -> NodeId {
     let at = nodes.iter().position(|&n| n == current).unwrap_or(0);
-    nodes[(at + 1) % nodes.len()]
+    let order = (1..=nodes.len()).map(|k| nodes[(at + k) % nodes.len()]);
+    order
+        .clone()
+        .find(|n| !avoid.contains(n))
+        .unwrap_or(nodes[(at + 1) % nodes.len()])
 }
 
 #[cfg(test)]
@@ -253,9 +272,15 @@ mod tests {
     }
 
     #[test]
-    fn next_after_wraps_around() {
-        let nodes = [NodeId::new(1), NodeId::new(2), NodeId::new(3)];
-        assert_eq!(next_after(&nodes, NodeId::new(3)), NodeId::new(1));
-        assert_eq!(next_after(&nodes, NodeId::new(1)), NodeId::new(2));
+    fn next_after_wraps_around_and_skips_avoided_nodes() {
+        let n = NodeId::new;
+        let nodes = [n(1), n(2), n(3)];
+        let none = BTreeSet::new();
+        assert_eq!(next_after(&nodes, n(3), &none), n(1));
+        assert_eq!(next_after(&nodes, n(1), &none), n(2));
+        let avoid = BTreeSet::from([n(2)]);
+        assert_eq!(next_after(&nodes, n(1), &avoid), n(3));
+        let all = BTreeSet::from([n(1), n(2), n(3)]);
+        assert_eq!(next_after(&nodes, n(1), &all), n(2));
     }
 }
