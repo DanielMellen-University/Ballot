@@ -7,8 +7,7 @@
 //! - [`consensus`] has roles and term changes.
 //! - [`election`] has RequestVote and an election-only cluster.
 //! - [`raft`] has the full node with log replication, snapshots, ReadIndex
-//!   reads and its
-//!   cluster.
+//!   reads and its cluster.
 //! - [`kv`] has the key-value state machine, client sessions and the client
 //!   that finds the leader.
 //! - [`sim_network`] is the seeded in-process network the tests run on.
