@@ -192,6 +192,7 @@ fn a_restarted_node_keeps_its_vote_and_log() {
             prev_log_term: Term::ZERO,
             entries: entries.clone(),
             leader_commit: LogIndex::new(1),
+            round: 1,
         }),
     })
     .unwrap();

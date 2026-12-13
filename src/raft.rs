@@ -15,6 +15,12 @@
 //! log. When a follower needs an entry the leader has already folded away,
 //! the leader sends its snapshot with InstallSnapshot instead.
 //!
+//! [`Raft::read_index`] serves reads without touching the log. The leader
+//! notes its commit index, sends a fresh round of AppendEntries and answers
+//! once a majority replies to that round in its term, which proves no newer
+//! leader can have committed anything past that index. A new leader waits
+//! until its own no-op commits before it picks a read index.
+//!
 //! [`RaftCluster`] wires nodes through the simulated network, with crash
 //! and restart, for tests.
 
@@ -52,6 +58,9 @@ pub struct AppendEntries {
     pub entries: Vec<Entry>,
     /// The leader's commit index.
     pub leader_commit: LogIndex,
+    /// Which send round this message belongs to. Echoed in the reply so the
+    /// leader knows the follower answered a message sent after a read began.
+    pub round: u64,
 }
 
 /// AppendEntries RPC reply.
@@ -63,6 +72,8 @@ pub struct AppendEntriesReply {
     pub match_index: LogIndex,
     /// On failure, the index the leader should try sending from next.
     pub conflict_index: LogIndex,
+    /// The round of the request this answers.
+    pub round: u64,
 }
 
 /// InstallSnapshot RPC arguments. A leader sends its whole snapshot in one
@@ -73,6 +84,8 @@ pub struct InstallSnapshot {
     pub term: Term,
     pub leader_id: NodeId,
     pub snapshot: Snapshot,
+    /// Which send round this message belongs to, as in [`AppendEntries`].
+    pub round: u64,
 }
 
 /// InstallSnapshot RPC reply.
@@ -82,6 +95,8 @@ pub struct InstallSnapshotReply {
     /// The last index where the follower now matches the leader. Zero when
     /// the request came from an old term and was refused.
     pub match_index: LogIndex,
+    /// The round of the request this answers.
+    pub round: u64,
 }
 
 /// Every message a Raft node sends.
@@ -191,6 +206,43 @@ struct Progress {
     next: LogIndex,
     /// Highest entry known to match the leader's log.
     matched: LogIndex,
+    /// Highest send round the follower answered in this term.
+    acked: u64,
+}
+
+/// Where a read started with [`Raft::read_index`] stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadState {
+    /// Waiting for a majority to confirm the leader, or for the leader to
+    /// commit an entry from its own term.
+    Pending,
+    /// Safe to answer from the state machine once it has applied this index.
+    Ready(LogIndex),
+    /// The node stopped leading, restarted or never had this read. Retry
+    /// on the leader.
+    Failed,
+}
+
+/// How a leader confirms a read. Only [`ReadCheck::Quorum`] is safe;
+/// [`ReadCheck::SkipQuorum`] exists so tests can show that the checks
+/// catch the stale reads it allows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReadCheck {
+    /// Wait for a majority to answer a round sent after the read began.
+    #[default]
+    Quorum,
+    /// Answer from local state without asking anyone. Unsafe.
+    SkipQuorum,
+}
+
+/// A read waiting on the leader.
+#[derive(Debug, Clone, Copy)]
+struct PendingRead {
+    /// First send round that went out after the read began.
+    round: u64,
+    /// The commit index to read at. `None` until the leader has committed
+    /// an entry from its current term.
+    index: Option<LogIndex>,
 }
 
 type Outbox = Vec<Message<RaftMessage>>;
@@ -213,6 +265,11 @@ pub struct Raft<S: Storage> {
     heartbeat_elapsed: u64,
     /// Leader only: progress per peer.
     progress: BTreeMap<NodeId, Progress>,
+    /// Send rounds so far. Grows with every broadcast and never resets.
+    round: u64,
+    /// Leader only: reads waiting to be confirmed, by caller-chosen id.
+    reads: BTreeMap<u64, PendingRead>,
+    read_check: ReadCheck,
 }
 
 impl<S: Storage> Raft<S> {
@@ -239,6 +296,9 @@ impl<S: Storage> Raft<S> {
             applied: Vec::new(),
             heartbeat_elapsed: 0,
             progress: BTreeMap::new(),
+            round: 0,
+            reads: BTreeMap::new(),
+            read_check: ReadCheck::Quorum,
         };
         raft.reroll_timeout();
         Ok(raft)
@@ -454,6 +514,7 @@ impl<S: Storage> Raft<S> {
             .storage_mut()
             .append(&[Entry::new(index, term, Command::Noop)])?;
         self.heartbeat_elapsed = 0;
+        self.reads.clear();
         self.progress = self
             .peers
             .iter()
@@ -461,6 +522,7 @@ impl<S: Storage> Raft<S> {
                 let progress = Progress {
                     next: index,
                     matched: LogIndex::ZERO,
+                    acked: 0,
                 };
                 (peer, progress)
             })
@@ -491,7 +553,74 @@ impl<S: Storage> Raft<S> {
         })
     }
 
+    /// Start a linearizable read under the caller's id `id`. The leader
+    /// sends a new round of AppendEntries; check on the read with
+    /// [`Raft::read_state`] and drop it with [`Raft::finish_read`].
+    /// Refused on any node that is not the leader.
+    pub fn read_index(&mut self, id: u64) -> Result<Outbox, ProposeError> {
+        if self.role() != Role::Leader {
+            return Err(ProposeError::NotLeader {
+                leader: self.leader,
+            });
+        }
+        let index = self.term_commit()?;
+        let read = PendingRead {
+            round: self.round + 1,
+            index,
+        };
+        self.reads.insert(id, read);
+        Ok(self.broadcast_append()?)
+    }
+
+    /// Where the read with id `id` stands.
+    pub fn read_state(&self, id: u64) -> ReadState {
+        let Some(read) = self.reads.get(&id) else {
+            return ReadState::Failed;
+        };
+        if self.role() != Role::Leader {
+            return ReadState::Failed;
+        }
+        match read.index {
+            Some(index) if self.confirmed(read.round) => ReadState::Ready(index),
+            _ => ReadState::Pending,
+        }
+    }
+
+    /// Forget a read once it is answered or abandoned.
+    pub fn finish_read(&mut self, id: u64) {
+        self.reads.remove(&id);
+    }
+
+    /// Reads this leader is still tracking.
+    pub fn pending_reads(&self) -> usize {
+        self.reads.len()
+    }
+
+    /// Choose how reads are confirmed. See [`ReadCheck`].
+    pub fn set_read_check(&mut self, check: ReadCheck) {
+        self.read_check = check;
+    }
+
+    /// Whether a majority, counting this node, answered round `round` or
+    /// a later one in the current term.
+    fn confirmed(&self, round: u64) -> bool {
+        if self.read_check == ReadCheck::SkipQuorum {
+            return true;
+        }
+        let acks = 1 + self.progress.values().filter(|p| p.acked >= round).count();
+        acks >= majority(self.cluster_size())
+    }
+
+    /// The commit index, once it holds an entry from the current term.
+    /// Before that a new leader may not know everything older leaders
+    /// committed.
+    fn term_commit(&self) -> Result<Option<LogIndex>, StorageError> {
+        let term = self.node.storage().term_at(self.commit_index)?;
+        Ok((term == self.term()).then_some(self.commit_index))
+    }
+
     fn broadcast_append(&mut self) -> Result<Outbox, StorageError> {
+        self.round += 1;
         let peers = self.peers.clone();
         peers.into_iter().map(|peer| self.append_to(peer)).collect()
     }
@@ -508,6 +637,7 @@ impl<S: Storage> Raft<S> {
                 term: self.term(),
                 leader_id: self.id(),
                 snapshot,
+                round: self.round,
             };
             return Ok(self.message(peer, RaftMessage::InstallSnapshot(request)));
         }
@@ -520,12 +650,22 @@ impl<S: Storage> Raft<S> {
             prev_log_term: store.term_at(prev_log_index)?,
             entries: store.entries(next, batch_end)?,
             leader_commit: self.commit_index,
+            round: self.round,
         };
         Ok(self.message(peer, RaftMessage::AppendEntries(request)))
     }
 
     /// Handle one incoming message, returning any messages to send.
     pub fn handle(&mut self, message: Message<RaftMessage>) -> Result<Outbox, StorageError> {
+        let out = self.dispatch(message);
+        if self.role() != Role::Leader {
+            // A node that stepped down can no longer confirm anything.
+            self.reads.clear();
+        }
+        out
+    }
+
+    fn dispatch(&mut self, message: Message<RaftMessage>) -> Result<Outbox, StorageError> {
         match message.payload {
             RaftMessage::RequestVote(request) => {
                 let reply = self.handle_request_vote(request)?;
@@ -623,11 +763,13 @@ impl<S: Storage> Raft<S> {
         &mut self,
         mut request: AppendEntries,
     ) -> Result<AppendEntriesReply, StorageError> {
+        let round = request.round;
         let reject = |term, conflict_index| AppendEntriesReply {
             term,
             success: false,
             match_index: LogIndex::ZERO,
             conflict_index,
+            round,
         };
         if request.term < self.term() {
             return Ok(reject(self.term(), LogIndex::ZERO));
@@ -651,6 +793,7 @@ impl<S: Storage> Raft<S> {
                     success: true,
                     match_index: last_sent,
                     conflict_index: last_sent.next(),
+                    round,
                 });
             }
             request.entries.drain(..skip);
@@ -711,6 +854,7 @@ impl<S: Storage> Raft<S> {
             success: true,
             match_index: last_new,
             conflict_index: last_new.next(),
+            round,
         })
     }
 
@@ -731,6 +875,9 @@ impl<S: Storage> Raft<S> {
         let Some(progress) = self.progress.get_mut(&from) else {
             return Ok(Vec::new());
         };
+        // Any reply in this term, even a rejection, shows the follower
+        // still accepts this node as leader.
+        progress.acked = progress.acked.max(reply.round);
         if reply.success {
             return self.record_match(from, reply.match_index);
         }
@@ -755,6 +902,7 @@ impl<S: Storage> Raft<S> {
             return Ok(InstallSnapshotReply {
                 term: self.term(),
                 match_index: LogIndex::ZERO,
+                round: request.round,
             });
         }
         self.observe(request.term)?;
@@ -772,6 +920,7 @@ impl<S: Storage> Raft<S> {
         Ok(InstallSnapshotReply {
             term: self.term(),
             match_index: last_index,
+            round: request.round,
         })
     }
 
@@ -787,6 +936,9 @@ impl<S: Storage> Raft<S> {
         }
         if self.role() != Role::Leader || reply.term != self.term() {
             return Ok(Vec::new());
+        }
+        if let Some(progress) = self.progress.get_mut(&from) {
+            progress.acked = progress.acked.max(reply.round);
         }
         self.record_match(from, reply.match_index)
     }
@@ -835,6 +987,11 @@ impl<S: Storage> Raft<S> {
             }
             index = index.prev().expect("index is above the commit index");
         }
+        if let Some(commit) = self.term_commit()? {
+            for read in self.reads.values_mut() {
+                read.index.get_or_insert(commit);
+            }
+        }
         self.apply()
     }
 
@@ -864,6 +1021,7 @@ pub struct RaftCluster<S: Storage = MemStorage> {
     down: BTreeSet<NodeId>,
     net: SimNetwork<RaftMessage>,
     seed: u64,
+    read_check: ReadCheck,
 }
 
 impl RaftCluster {
@@ -913,6 +1071,7 @@ impl<S: Reopen> RaftCluster<S> {
             down: BTreeSet::new(),
             net: SimNetwork::new(seed),
             seed,
+            read_check: ReadCheck::Quorum,
         })
     }
 
@@ -976,6 +1135,25 @@ impl<S: Reopen> RaftCluster<S> {
         Ok(proposal.index)
     }
 
+    /// Start a read on one node, leader or not. See [`Raft::read_index`].
+    pub fn read_index_on(&mut self, id: NodeId, read: u64) -> Result<(), ProposeError> {
+        let node = self
+            .node_mut(id)
+            .ok_or(ProposeError::NotLeader { leader: None })?;
+        for message in node.read_index(read)? {
+            self.net.send(message.from, message.to, message.payload);
+        }
+        Ok(())
+    }
+
+    /// Set how every node confirms reads, now and after restarts.
+    pub fn set_read_check(&mut self, check: ReadCheck) {
+        self.read_check = check;
+        for node in &mut self.nodes {
+            node.set_read_check(check);
+        }
+    }
+
     /// Stop a node. It stops ticking and every message to it is lost.
     pub fn crash(&mut self, id: NodeId) {
         self.down.insert(id);
@@ -997,7 +1175,8 @@ impl<S: Reopen> RaftCluster<S> {
         let store = old.into_storage().reopen().expect("reopen storage");
         let node = Node::open(id, store).expect("load term and vote");
         let seed = self.seed ^ self.net.now();
-        let raft = Raft::new(node, peers, seed).expect("load snapshot");
+        let mut raft = Raft::new(node, peers, seed).expect("load snapshot");
+        raft.set_read_check(self.read_check);
         self.nodes.insert(position, raft);
     }
 
@@ -1087,6 +1266,7 @@ mod tests {
             prev_log_term: Term::new(prev.1),
             entries,
             leader_commit: LogIndex::new(leader_commit),
+            round: 1,
         };
         let out = raft
             .handle(Message {
@@ -1229,6 +1409,7 @@ mod tests {
             success,
             match_index: LogIndex::new(if success { index } else { 0 }),
             conflict_index: LogIndex::new(if success { index + 1 } else { index }),
+            round: raft.round,
         };
         raft.handle(Message {
             from: id(from),
@@ -1362,6 +1543,7 @@ mod tests {
             success: false,
             match_index: LogIndex::ZERO,
             conflict_index: LogIndex::ZERO,
+            round: 0,
         };
         let out = raft
             .handle(Message {
@@ -1473,6 +1655,7 @@ mod tests {
             term: Term::new(term),
             leader_id: id(2),
             snapshot,
+            round: 1,
         };
         let out = raft
             .handle(Message {
@@ -1523,6 +1706,7 @@ mod tests {
         let done = InstallSnapshotReply {
             term: raft.term(),
             match_index: LogIndex::new(3),
+            round: raft.round,
         };
         let out = raft
             .handle(Message {
@@ -1646,5 +1830,116 @@ mod tests {
         assert!(!ask(&mut raft, 4, 2), "shorter log in the same term");
         assert!(!ask(&mut raft, 9, 1), "older last term");
         assert!(ask(&mut raft, 5, 2), "as fresh as the snapshot");
+    }
+
+    /// A reply from `from` to send round `round`, matching the whole log.
+    fn answer_round(raft: &mut Raft<MemStorage>, from: u64, round: u64, matched: u64) {
+        let reply = AppendEntriesReply {
+            term: raft.term(),
+            success: true,
+            match_index: LogIndex::new(matched),
+            conflict_index: LogIndex::new(matched + 1),
+            round,
+        };
+        raft.handle(Message {
+            from: id(from),
+            to: id(1),
+            payload: RaftMessage::AppendEntriesReply(reply),
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_read_waits_for_a_majority_to_answer_a_round_sent_after_it() {
+        let (mut raft, _) = leader(1, &[], 2);
+        reply(&mut raft, 2, true, 1);
+        assert_eq!(raft.commit_index(), LogIndex::new(1));
+        let before = raft.round;
+        let out = raft.read_index(7).unwrap();
+        let sent = appends(&out);
+        assert_eq!(sent.len(), 2, "a read sends a fresh round to every peer");
+        assert!(sent.iter().all(|(_, r)| r.round == before + 1));
+        assert_eq!(raft.read_state(7), ReadState::Pending);
+        answer_round(&mut raft, 3, before, 1);
+        assert_eq!(raft.read_state(7), ReadState::Pending, "an older round");
+        answer_round(&mut raft, 2, before + 1, 1);
+        assert_eq!(raft.read_state(7), ReadState::Ready(LogIndex::new(1)));
+        assert_eq!(raft.log().unwrap().len(), 1, "reads add nothing to the log");
+        raft.finish_read(7);
+        assert_eq!(raft.read_state(7), ReadState::Failed);
+        assert_eq!(raft.pending_reads(), 0);
+    }
+
+    #[test]
+    fn a_new_leader_reads_only_after_committing_in_its_term() {
+        let (mut raft, _) = leader(1, &[1], 2);
+        assert_eq!(raft.commit_index(), LogIndex::ZERO);
+        raft.read_index(1).unwrap();
+        let round = raft.round;
+        answer_round(&mut raft, 2, round, 1);
+        answer_round(&mut raft, 3, round, 1);
+        assert_eq!(raft.commit_index(), LogIndex::ZERO);
+        assert_eq!(
+            raft.read_state(1),
+            ReadState::Pending,
+            "confirmed, but the no-op has not committed"
+        );
+        answer_round(&mut raft, 2, round, 2);
+        assert_eq!(raft.commit_index(), LogIndex::new(2));
+        assert_eq!(raft.read_state(1), ReadState::Ready(LogIndex::new(2)));
+    }
+
+    #[test]
+    fn reads_fail_when_the_leader_steps_down() {
+        let (mut raft, _) = leader(1, &[], 2);
+        reply(&mut raft, 2, true, 1);
+        raft.read_index(1).unwrap();
+        assert_eq!(raft.read_state(9), ReadState::Failed, "never started");
+        let newer = AppendEntriesReply {
+            term: Term::new(5),
+            success: false,
+            match_index: LogIndex::ZERO,
+            conflict_index: LogIndex::ZERO,
+            round: raft.round,
+        };
+        raft.handle(Message {
+            from: id(3),
+            to: id(1),
+            payload: RaftMessage::AppendEntriesReply(newer),
+        })
+        .unwrap();
+        assert_eq!(raft.role(), Role::Follower);
+        assert_eq!(raft.read_state(1), ReadState::Failed);
+        assert_eq!(raft.pending_reads(), 0);
+        assert_eq!(
+            raft.read_index(2).unwrap_err(),
+            ProposeError::NotLeader { leader: None }
+        );
+    }
+
+    #[test]
+    fn a_single_node_reads_at_once() {
+        let (mut raft, _) = leader(0, &[], 0);
+        assert!(raft.read_index(3).unwrap().is_empty());
+        assert_eq!(raft.read_state(3), ReadState::Ready(LogIndex::new(1)));
+    }
+
+    #[test]
+    fn skipping_the_quorum_answers_without_any_reply() {
+        let (mut raft, _) = leader(1, &[], 2);
+        reply(&mut raft, 2, true, 1);
+        raft.read_index(1).unwrap();
+        assert_eq!(raft.read_state(1), ReadState::Pending);
+        raft.set_read_check(ReadCheck::SkipQuorum);
+        assert_eq!(raft.read_state(1), ReadState::Ready(LogIndex::new(1)));
+    }
+
+    #[test]
+    fn followers_echo_the_round_they_answer() {
+        let mut raft = node(1, &[], 2);
+        assert_eq!(append(&mut raft, 1, (0, 0), vec![], 0).round, 1);
+        assert_eq!(append(&mut raft, 1, (5, 1), vec![], 0).round, 1);
+        let snapshot = snapshot_at(3, 1);
+        assert_eq!(install(&mut raft, 1, snapshot).round, 1);
     }
 }

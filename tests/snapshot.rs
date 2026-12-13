@@ -284,6 +284,7 @@ fn install(
         term,
         leader_id: from,
         snapshot: snapshot.clone(),
+        round: 1,
     };
     let out = cluster
         .node_mut(to)
@@ -374,6 +375,7 @@ fn stale_duplicate_and_old_term_snapshots_are_harmless() {
     let stale = InstallSnapshotReply {
         term,
         match_index: old.meta.last_index,
+        round: 0,
     };
     let matched = cluster.node(leader).unwrap().match_index(other).unwrap();
     cluster
