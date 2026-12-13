@@ -6,6 +6,7 @@ use ballot::{
     consensus::Role,
     kv::{KvClient, KvCluster, KvError, KvRequest, Poll, Ticket},
     log::{ClientId, ClientOp, Command, RequestId},
+    raft::ReadCheck,
     storage::{Durability, Reopen},
     types::NodeId,
 };
@@ -197,7 +198,7 @@ fn the_same_request_twice_in_the_log_is_applied_once() {
     );
     let first = cluster.submit(leader, put.clone()).unwrap();
     let second = cluster.submit(leader, put.clone()).unwrap();
-    assert_ne!(first.index, second.index, "both copies are in the log");
+    assert_ne!(first.wait, second.wait, "both copies are in the log");
     assert_eq!(settle(&mut cluster, &first, 100), Poll::Done(None));
     assert_eq!(
         settle(&mut cluster, &second, 100),
@@ -482,16 +483,24 @@ fn next(state: &mut u64) -> u64 {
 
 /// Checks a finished history against the committed log.
 ///
-/// Reads and writes all go through the log, so the log order is the
-/// order the store answered in. The history is linearizable with that
-/// order as witness when (1) replaying the log through a plain map with
-/// first-copy-wins dedup gives every answer the client saw, and (2) a call
-/// that finished before another started sits earlier in the log.
+/// Puts and deletes go through the log, so the log order is the order the
+/// store applied them in. Gets do not, so each one has to fit somewhere in
+/// that order. The history is linearizable when (1) replaying the log
+/// through a plain map with first-copy-wins dedup gives every write the
+/// answer its client saw, (2) a write that finished before another started
+/// sits earlier in the log, and (3) every get can be placed at a point in
+/// the log whose state holds the value it read, after every write that
+/// finished before it started, before every write that started after it
+/// finished, and no earlier than any get that finished before it started.
+/// Gets are placed greedily at the earliest point that fits, which is
+/// enough because their only order constraints are lower bounds.
 fn check_linearizable(calls: &[Call], log: &[ballot::log::Entry]) -> BTreeMap<Vec<u8>, Vec<u8>> {
     let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     let mut last_seq: BTreeMap<ClientId, u64> = BTreeMap::new();
+    // states[p] is the map after the first p writes.
+    let mut states = vec![model.clone()];
     let mut placed: BTreeMap<RequestId, (usize, Option<Vec<u8>>)> = BTreeMap::new();
-    for (position, entry) in log.iter().enumerate() {
+    for entry in log {
         let Command::Client { id, op } = &entry.command else {
             continue;
         };
@@ -499,17 +508,22 @@ fn check_linearizable(calls: &[Call], log: &[ballot::log::Entry]) -> BTreeMap<Ve
         if id.seq <= *seen {
             continue;
         }
-        assert_eq!(id.seq, *seen + 1, "{id} skipped a sequence number");
         *seen = id.seq;
         let answer = match op {
-            ClientOp::Get { key } => model.get(key).cloned(),
+            ClientOp::Get { .. } => panic!("{id} is a get in the log"),
             ClientOp::Put { key, value } => model.insert(key.clone(), value.clone()),
             ClientOp::Delete { key } => model.remove(key),
         };
-        placed.insert(*id, (position, answer));
+        placed.insert(*id, (states.len() - 1, answer));
+        states.push(model.clone());
     }
+    let answered = |call: &Call| call.answered.as_ref().expect("every call finishes").0;
+    let (reads, writes): (Vec<&Call>, Vec<&Call>) = calls
+        .iter()
+        .partition(|c| matches!(c.op, ClientOp::Get { .. }));
+
     let mut finished: Vec<(u64, usize)> = Vec::new();
-    for call in calls {
+    for call in &writes {
         let (_, answer) = call.answered.as_ref().expect("every call finishes");
         let (position, want) = placed
             .get(&call.id)
@@ -519,10 +533,10 @@ fn check_linearizable(calls: &[Call], log: &[ballot::log::Entry]) -> BTreeMap<Ve
             "{} {:?} got the wrong answer",
             call.id, call.op
         );
-        finished.push((call.answered.as_ref().unwrap().0, *position));
+        finished.push((answered(call), *position));
     }
     finished.sort();
-    for call in calls {
+    for call in &writes {
         let position = placed[&call.id].0;
         let before = finished.partition_point(|&(at, _)| at < call.invoked);
         if let Some(&(at, earlier)) = finished[..before].iter().max_by_key(|f| f.1) {
@@ -532,6 +546,40 @@ fn check_linearizable(calls: &[Call], log: &[ballot::log::Entry]) -> BTreeMap<Ve
                 call.id
             );
         }
+    }
+
+    let mut reads = reads;
+    reads.sort_by_key(|c| c.invoked);
+    let mut read_points: Vec<(u64, usize)> = Vec::new();
+    for call in reads {
+        let ClientOp::Get { key } = &call.op else {
+            unreachable!()
+        };
+        let (at, value) = call.answered.as_ref().expect("every call finishes");
+        let after_writes = finished
+            .iter()
+            .filter(|&&(done, _)| done < call.invoked)
+            .map(|&(_, p)| p + 1);
+        let after_reads = read_points
+            .iter()
+            .filter(|&&(done, _)| done < call.invoked)
+            .map(|&(_, p)| p);
+        let lo = after_writes.chain(after_reads).max().unwrap_or(0);
+        let hi = writes
+            .iter()
+            .filter(|w| w.invoked > *at)
+            .map(|w| placed[&w.id].0)
+            .min()
+            .unwrap_or(states.len() - 1);
+        let point = (lo..=hi)
+            .find(|&p| states[p].get(key) == value.as_ref())
+            .unwrap_or_else(|| {
+                panic!(
+                    "{} read {value:?} for {key:?}, which fits no point in {lo}..={hi}",
+                    call.id
+                )
+            });
+        read_points.push((*at, point));
     }
     model
 }
@@ -684,6 +732,11 @@ fn run_workload<S: Reopen>(
     let answered = calls.iter().filter(|c| c.answered.is_some()).count();
     assert_eq!(answered, calls.len(), "{ctx}");
     assert!(calls.len() > 100, "{ctx}: only {} calls ran", calls.len());
+    let gets = calls
+        .iter()
+        .filter(|c| matches!(c.op, ClientOp::Get { .. }))
+        .count();
+    assert!(gets > 20, "{ctx}: only {gets} gets ran");
     assert!(cluster.leader().is_some(), "{ctx}: a leader after healing");
     if snapshots.is_some() {
         let compacted = ids
@@ -764,33 +817,33 @@ fn disk_workloads_with_snapshots_stay_linearizable_across_full_restarts() {
 
 #[test]
 fn the_checker_catches_a_stale_read() {
-    let id = |seq| RequestId {
-        client: ClientId::new(1),
+    let id = |client, seq| RequestId {
+        client: ClientId::new(client),
         seq,
     };
-    let entry = |index: u64, seq, op| {
+    let entry = |index: u64, req, op| {
         ballot::log::Entry::new(
             ballot::types::LogIndex::new(index),
             ballot::types::Term::new(1),
-            Command::Client { id: id(seq), op },
+            Command::Client { id: req, op },
         )
     };
-    let put = ClientOp::Put {
+    let put = |value: &str| ClientOp::Put {
         key: b"k".to_vec(),
-        value: b"v".to_vec(),
+        value: value.as_bytes().to_vec(),
     };
     let get = ClientOp::Get { key: b"k".to_vec() };
-    let log = [entry(1, 1, put.clone()), entry(2, 2, get.clone())];
+    let log = [entry(1, id(1, 1), put("v"))];
     let calls = |read: Option<Vec<u8>>| {
         vec![
             Call {
-                id: id(1),
-                op: put.clone(),
+                id: id(1, 1),
+                op: put("v"),
                 invoked: 0,
                 answered: Some((5, None)),
             },
             Call {
-                id: id(2),
+                id: id(1, 2),
                 op: get.clone(),
                 invoked: 6,
                 answered: Some((9, read)),
@@ -801,25 +854,144 @@ fn the_checker_catches_a_stale_read() {
     let stale = std::panic::catch_unwind(|| check_linearizable(&calls(None), &log));
     assert!(stale.is_err(), "a read that misses a finished write fails");
 
-    // Answers that match the log are still wrong if the log order breaks
-    // real time: here the read sits before a write that finished first.
-    let reader = RequestId {
-        client: ClientId::new(2),
-        seq: 1,
-    };
-    let reordered = [
-        ballot::log::Entry::new(
-            ballot::types::LogIndex::new(1),
-            ballot::types::Term::new(1),
-            Command::Client {
-                id: reader,
-                op: get.clone(),
+    // A read that overlaps the write may see either value.
+    let mut overlapping = calls(None);
+    overlapping[1].invoked = 3;
+    check_linearizable(&overlapping, &log);
+
+    // A read that finished before the write started cannot see it.
+    let mut early = calls(some("v"));
+    early[1].invoked = 0;
+    early[1].answered = Some((1, some("v")));
+    early[0].invoked = 2;
+    let future = std::panic::catch_unwind(|| check_linearizable(&early, &log));
+    assert!(future.is_err(), "a read cannot see a later write");
+
+    // Two reads in a row cannot go back in time.
+    let log2 = [entry(1, id(1, 1), put("v")), entry(2, id(2, 1), put("w"))];
+    let reads = |second: &str| {
+        vec![
+            Call {
+                id: id(1, 1),
+                op: put("v"),
+                invoked: 0,
+                answered: Some((1, None)),
             },
-        ),
-        entry(2, 1, put.clone()),
+            Call {
+                id: id(2, 1),
+                op: put("w"),
+                invoked: 2,
+                answered: Some((20, some("v"))),
+            },
+            Call {
+                id: id(3, 1),
+                op: get.clone(),
+                invoked: 3,
+                answered: Some((4, some("w"))),
+            },
+            Call {
+                id: id(4, 1),
+                op: get.clone(),
+                invoked: 5,
+                answered: Some((6, some(second))),
+            },
+        ]
+    };
+    check_linearizable(&reads("w"), &log2);
+    let backwards = std::panic::catch_unwind(|| check_linearizable(&reads("v"), &log2));
+    assert!(
+        backwards.is_err(),
+        "a later read sees at least what an earlier one did"
+    );
+
+    // Answers that match the log are still wrong if the log order breaks
+    // real time: here the second write in the log finished first.
+    let reordered = [entry(1, id(2, 1), put("w")), entry(2, id(1, 1), put("v"))];
+    let history = vec![
+        Call {
+            id: id(1, 1),
+            op: put("v"),
+            invoked: 0,
+            answered: Some((1, some("w"))),
+        },
+        Call {
+            id: id(2, 1),
+            op: put("w"),
+            invoked: 2,
+            answered: Some((3, None)),
+        },
     ];
-    let mut history = calls(None);
-    history[1].id = reader;
     let out_of_order = std::panic::catch_unwind(|| check_linearizable(&history, &reordered));
     assert!(out_of_order.is_err(), "real-time order is enforced");
+
+    // A get never belongs in the log.
+    let with_get = [
+        entry(1, id(1, 1), put("v")),
+        entry(2, id(1, 2), get.clone()),
+    ];
+    let logged = std::panic::catch_unwind(|| check_linearizable(&calls(some("v")), &with_get));
+    assert!(logged.is_err(), "gets skip the log");
+}
+
+/// The fault the checker exists for: an old leader cut off from the
+/// majority answers a get from its own stale store. With the quorum check
+/// skipped it does, and the checker rejects the history.
+#[test]
+fn skipping_the_read_quorum_serves_a_stale_read_the_checker_rejects() {
+    let mut cluster = KvCluster::new(5, 41);
+    cluster.set_read_check(ReadCheck::SkipQuorum);
+    let mut writer = client(1, cluster.ids());
+    writer.put(&mut cluster, b"k", b"old", 500).unwrap();
+    ticks(&mut cluster, 20);
+    let old = cluster.leader().unwrap();
+    let rest: Vec<NodeId> = cluster.ids().into_iter().filter(|&n| n != old).collect();
+    cluster.net_mut().set_partition(&[old], &rest, true);
+    let mut t = 0;
+    let mut calls = vec![Call {
+        id: RequestId {
+            client: ClientId::new(1),
+            seq: 1,
+        },
+        op: ClientOp::Put {
+            key: b"k".to_vec(),
+            value: b"old".to_vec(),
+        },
+        invoked: t,
+        answered: Some((t, None)),
+    }];
+    t += 1;
+
+    let mut majority = client(2, rest.clone());
+    let put = majority.put(&mut cluster, b"k", b"new", 500).unwrap();
+    calls.push(Call {
+        id: RequestId {
+            client: ClientId::new(2),
+            seq: 1,
+        },
+        op: ClientOp::Put {
+            key: b"k".to_vec(),
+            value: b"new".to_vec(),
+        },
+        invoked: t,
+        answered: Some((t, put)),
+    });
+    t += 1;
+
+    let read = req(3, 1, ClientOp::Get { key: b"k".to_vec() });
+    let ticket = cluster.submit(old, read.clone()).unwrap();
+    let Poll::Done(value) = cluster.poll(&ticket) else {
+        panic!("without the quorum check the old leader answers at once");
+    };
+    assert_eq!(value, some("old"), "a stale read");
+    calls.push(Call {
+        id: read.id,
+        op: read.op,
+        invoked: t,
+        answered: Some((t, value)),
+    });
+
+    let new = cluster.leader().unwrap();
+    let log = cluster.raft().node(new).unwrap().applied().to_vec();
+    let caught = std::panic::catch_unwind(|| check_linearizable(&calls, &log));
+    assert!(caught.is_err(), "the checker rejects the stale read");
 }

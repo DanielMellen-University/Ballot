@@ -214,12 +214,13 @@ fn a_whole_cluster_restarts_from_snapshots_and_log_tails_on_disk() {
         );
         let store = cluster.store(node).unwrap();
         assert_eq!(store.last_seq(ClientId::new(1)), 17);
-        assert_eq!(store.last_seq(ClientId::new(2)), 2);
+        // The get skipped the log, so the delete is client 2's latest.
+        assert_eq!(store.last_seq(ClientId::new(2)), 1);
         let latest = RequestId {
             client: ClientId::new(2),
-            seq: 2,
+            seq: 1,
         };
-        assert_eq!(store.answer(latest), Some(&Some(b"14".to_vec())));
+        assert_eq!(store.answer(latest), Some(&Some(b"13".to_vec())));
     }
 
     // A retry of the last write from before the restart is still dropped.
@@ -284,6 +285,7 @@ fn install(
         term,
         leader_id: from,
         snapshot: snapshot.clone(),
+        round: 1,
     };
     let out = cluster
         .node_mut(to)
@@ -374,6 +376,7 @@ fn stale_duplicate_and_old_term_snapshots_are_harmless() {
     let stale = InstallSnapshotReply {
         term,
         match_index: old.meta.last_index,
+        round: 0,
     };
     let matched = cluster.node(leader).unwrap().match_index(other).unwrap();
     cluster

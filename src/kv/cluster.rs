@@ -6,7 +6,9 @@ use std::path::Path;
 
 use super::{Answer, KvStore};
 use crate::log::{ClientOp, Command, RequestId};
-use crate::raft::{CompactError, ProposeError, Raft, RaftCluster, RaftMessage};
+use crate::raft::{
+    CompactError, ProposeError, Raft, RaftCluster, RaftMessage, ReadCheck, ReadState,
+};
 use crate::sim_network::SimNetwork;
 use crate::storage::{DiskStorage, Durability, MemStorage, Reopen, Storage, StorageError};
 use crate::types::{LogIndex, NodeId, Term};
@@ -63,13 +65,31 @@ impl From<ProposeError> for KvError {
     }
 }
 
-/// Where a submitted request sits in one node's log.
+/// A request one node took, to check on with [KvCluster::poll].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ticket {
     pub node: NodeId,
-    pub index: LogIndex,
+    /// The node's term when it took the request.
     pub term: Term,
     pub id: RequestId,
+    pub wait: Wait,
+}
+
+/// What a ticket waits on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wait {
+    /// A put or delete at this index in the node's log.
+    Entry(LogIndex),
+    /// A get served by ReadIndex, under this read id.
+    Read(u64),
+}
+
+/// A get waiting on its leader's ReadIndex.
+#[derive(Debug, Clone)]
+struct PendingGet {
+    node: NodeId,
+    id: RequestId,
+    key: Vec<u8>,
 }
 
 /// What a client learns by checking on a ticket.
@@ -93,10 +113,20 @@ pub enum Poll {
 /// committed entries after it once it learns the commit index from a
 /// leader. A follower that installs a snapshot from the leader swaps its
 /// store for the one in the snapshot.
+///
+/// Puts and deletes go through the log. Gets do not: the leader serves them
+/// with [Raft::read_index] and answers from its store once the read is
+/// confirmed and the store has applied up to the read index.
 pub struct KvCluster<S: Storage = MemStorage> {
     raft: RaftCluster<S>,
     stores: BTreeMap<NodeId, KvStore>,
     snapshot_threshold: Option<u64>,
+    next_read: u64,
+    /// Gets waiting on a leader, by read id.
+    reads: BTreeMap<u64, PendingGet>,
+    /// Gets that answered or failed, kept until their client sends its
+    /// next request.
+    finished: BTreeMap<u64, (RequestId, Poll)>,
 }
 
 impl KvCluster {
@@ -130,6 +160,9 @@ impl<S: Reopen> KvCluster<S> {
             raft,
             stores,
             snapshot_threshold: None,
+            next_read: 1,
+            reads: BTreeMap::new(),
+            finished: BTreeMap::new(),
         }
     }
 
@@ -189,6 +222,16 @@ impl<S: Reopen> KvCluster<S> {
         }
     }
 
+    /// Choose how leaders confirm gets. Only [ReadCheck::Quorum] is safe.
+    pub fn set_read_check(&mut self, check: ReadCheck) {
+        self.raft.set_read_check(check);
+    }
+
+    /// Gets still waiting on a leader.
+    pub fn pending_reads(&self) -> usize {
+        self.reads.len()
+    }
+
     /// The Raft nodes underneath, for reading roles, logs and terms.
     pub fn raft(&self) -> &RaftCluster<S> {
         &self.raft
@@ -242,32 +285,106 @@ impl<S: Reopen> KvCluster<S> {
         self.snapshot_due();
         self.raft.tick();
         self.apply_committed();
+        self.resolve_reads();
     }
 
-    /// Hand a request to one node. A leader appends it to its log and
-    /// returns a ticket to check on; any other node says who leads.
+    /// Hand a request to one node. A leader appends a put or delete to its
+    /// log, or starts a ReadIndex read for a get, and returns a ticket to
+    /// check on; any other node says who leads.
     pub fn submit(&mut self, to: NodeId, request: KvRequest) -> Result<Ticket, KvError> {
         if self.raft.is_down(to) || !self.stores.contains_key(&to) {
             return Err(KvError::Unavailable { node: to });
         }
-        let command = Command::Client {
-            id: request.id,
-            op: request.op,
+        // A client sends one request at a time, so anything left from its
+        // earlier gets is no longer wanted.
+        self.forget_reads(request.id);
+        let op = match request.op {
+            ClientOp::Get { key } => return self.submit_get(to, request.id, key),
+            op => op,
         };
+        let command = Command::Client { id: request.id, op };
         let index = self.raft.propose_to(to, command)?;
         let term = self.raft.node(to).expect("node exists").term();
         // A single node commits on its own, so apply right away.
         self.apply_committed();
         Ok(Ticket {
             node: to,
-            index,
             term,
             id: request.id,
+            wait: Wait::Entry(index),
         })
     }
 
-    /// Check whether the entry behind `ticket` has committed on its node.
+    fn submit_get(&mut self, to: NodeId, id: RequestId, key: Vec<u8>) -> Result<Ticket, KvError> {
+        let read = self.next_read;
+        self.raft.read_index_on(to, read)?;
+        self.next_read += 1;
+        let term = self.raft.node(to).expect("node exists").term();
+        self.reads.insert(read, PendingGet { node: to, id, key });
+        // A single node confirms on its own, so answer right away.
+        self.resolve_reads();
+        Ok(Ticket {
+            node: to,
+            term,
+            id,
+            wait: Wait::Read(read),
+        })
+    }
+
+    /// Drop every get from the client behind `id` other than `id` itself.
+    fn forget_reads(&mut self, id: RequestId) {
+        let other = |got: &RequestId| got.client == id.client && *got != id;
+        self.finished.retain(|_, (got, _)| !other(got));
+        let stale: Vec<u64> = self
+            .reads
+            .iter()
+            .filter(|(_, get)| other(&get.id))
+            .map(|(&read, _)| read)
+            .collect();
+        for read in stale {
+            let get = self.reads.remove(&read).expect("listed above");
+            if let Some(node) = self.raft.node_mut(get.node) {
+                node.finish_read(read);
+            }
+        }
+    }
+
+    /// Answer every get whose leader confirmed it and whose store caught
+    /// up to its read index, and fail those whose leader lost its place.
+    fn resolve_reads(&mut self) {
+        let mut done = Vec::new();
+        for (&read, get) in &self.reads {
+            let poll = match self.raft.node(get.node) {
+                Some(node) if !self.raft.is_down(get.node) => match node.read_state(read) {
+                    ReadState::Pending => continue,
+                    ReadState::Failed => Poll::Lost,
+                    ReadState::Ready(index) => {
+                        let store = &self.stores[&get.node];
+                        if store.last_applied() < index {
+                            continue;
+                        }
+                        Poll::Done(store.get(&get.key).map(<[u8]>::to_vec))
+                    }
+                },
+                _ => Poll::Lost,
+            };
+            done.push((read, poll));
+        }
+        for (read, poll) in done {
+            let get = self.reads.remove(&read).expect("listed above");
+            if let Some(node) = self.raft.node_mut(get.node) {
+                node.finish_read(read);
+            }
+            self.finished.insert(read, (get.id, poll));
+        }
+    }
+
+    /// Check whether the request behind `ticket` has finished on its node.
     pub fn poll(&self, ticket: &Ticket) -> Poll {
+        let index = match ticket.wait {
+            Wait::Entry(index) => index,
+            Wait::Read(read) => return self.poll_read(ticket.node, read),
+        };
         let (Some(node), Some(store)) = (self.raft.node(ticket.node), self.store(ticket.node))
         else {
             return Poll::Lost;
@@ -275,10 +392,10 @@ impl<S: Reopen> KvCluster<S> {
         if self.raft.is_down(ticket.node) {
             return Poll::Lost;
         }
-        if store.last_applied() < ticket.index {
+        if store.last_applied() < index {
             return Poll::Pending;
         }
-        if let Some(applied) = node.applied_entry(ticket.index)
+        if let Some(applied) = node.applied_entry(index)
             && applied.term != ticket.term
         {
             // Same index, different term: a newer leader replaced it.
@@ -292,6 +409,16 @@ impl<S: Reopen> KvCluster<S> {
             Some(answer) => Poll::Done(answer.clone()),
             None => Poll::Lost,
         }
+    }
+
+    fn poll_read(&self, node: NodeId, read: u64) -> Poll {
+        if let Some((_, poll)) = self.finished.get(&read) {
+            return poll.clone();
+        }
+        if self.reads.contains_key(&read) && !self.raft.is_down(node) {
+            return Poll::Pending;
+        }
+        Poll::Lost
     }
 
     fn apply_committed(&mut self) {

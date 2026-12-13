@@ -36,9 +36,9 @@ struct InFlight {
 /// within [`RETRY_TICKS`], for example an old leader cut off from the
 /// majority, is skipped for the next one in the list.
 ///
-/// Gets go through the log like writes. An answer only comes back once a
-/// majority has committed the get, so a cut-off old leader can never
-/// answer with a value that a newer leader already replaced.
+/// Gets skip the log. The leader serves them with ReadIndex: it answers
+/// only after a majority confirms it still leads, so a cut-off old leader
+/// can never answer with a value that a newer leader already replaced.
 #[derive(Debug)]
 pub struct KvClient {
     id: ClientId,
