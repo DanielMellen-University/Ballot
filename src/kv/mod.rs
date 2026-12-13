@@ -16,7 +16,7 @@ use crate::log::{ClientId, ClientOp, Command, Entry, RequestId};
 use crate::types::LogIndex;
 
 pub use client::{KvClient, RETRY_TICKS};
-pub use cluster::{KvCluster, KvError, KvRequest, Poll, Ticket};
+pub use cluster::{KvCluster, KvError, KvRequest, Poll, Ticket, Wait};
 pub use snapshot::SnapshotError;
 
 /// The answer to a client request: the value read for a get, or the value
