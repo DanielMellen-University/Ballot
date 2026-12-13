@@ -7,12 +7,15 @@
 //! - [`consensus`] has roles and term changes.
 //! - [`election`] has RequestVote and an election-only cluster.
 //! - [`raft`] has the full node with log replication and its cluster.
+//! - [`kv`] has the key-value state machine, client sessions and the client
+//!   that finds the leader.
 //! - [`sim_network`] is the seeded in-process network the tests run on.
 //!
 //! See `DESIGN.md`, `ROADMAP.md` and `BACKLOG.md` for the plan.
 
 pub mod consensus;
 pub mod election;
+pub mod kv;
 pub mod log;
 pub mod raft;
 pub mod sim_network;

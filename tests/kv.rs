@@ -1,0 +1,689 @@
+use std::collections::BTreeMap;
+
+use ballot::{
+    consensus::Role,
+    kv::{KvClient, KvCluster, KvError, KvRequest, Poll, Ticket},
+    log::{ClientId, ClientOp, Command, RequestId},
+    types::NodeId,
+};
+
+fn client(n: u64, nodes: Vec<NodeId>) -> KvClient {
+    KvClient::new(ClientId::new(n), nodes)
+}
+
+fn req(client: u64, seq: u64, op: ClientOp) -> KvRequest {
+    KvRequest {
+        id: RequestId {
+            client: ClientId::new(client),
+            seq,
+        },
+        op,
+    }
+}
+
+fn some(value: &str) -> Option<Vec<u8>> {
+    Some(value.as_bytes().to_vec())
+}
+
+fn ticks(cluster: &mut KvCluster, n: u64) {
+    for _ in 0..n {
+        cluster.tick();
+    }
+}
+
+fn elect(cluster: &mut KvCluster) -> NodeId {
+    for _ in 0..500 {
+        if let Some(leader) = cluster.leader() {
+            return leader;
+        }
+        cluster.tick();
+    }
+    panic!("no leader");
+}
+
+/// Wait for a ticket to leave `Pending`.
+fn settle(cluster: &mut KvCluster, ticket: &Ticket, max: u64) -> Poll {
+    for _ in 0..max {
+        match cluster.poll(ticket) {
+            Poll::Pending => cluster.tick(),
+            other => return other,
+        }
+    }
+    cluster.poll(ticket)
+}
+
+/// Submit to `to`, following leader hints and skipping down nodes, until
+/// a leader takes it.
+fn submit(cluster: &mut KvCluster, mut to: NodeId, request: &KvRequest) -> Ticket {
+    let ids = cluster.ids();
+    for attempt in 0..500 {
+        match cluster.submit(to, request.clone()) {
+            Ok(ticket) => return ticket,
+            Err(KvError::NotLeader {
+                leader_hint: Some(leader),
+            }) if !cluster.is_down(leader) && leader != to => to = leader,
+            Err(_) => {
+                cluster.tick();
+                to = ids[attempt % ids.len()];
+            }
+        }
+    }
+    panic!("no node took {request:?}");
+}
+
+/// How many committed entries on `node` carry request `id`.
+fn copies(cluster: &KvCluster, node: NodeId, id: RequestId) -> usize {
+    cluster
+        .raft()
+        .node(node)
+        .unwrap()
+        .applied()
+        .iter()
+        .filter(|e| matches!(&e.command, Command::Client { id: got, .. } if *got == id))
+        .count()
+}
+
+#[test]
+fn put_get_delete_and_overwrite() {
+    let mut cluster = KvCluster::new(3, 1);
+    let mut kv = client(1, cluster.ids());
+    assert_eq!(kv.get(&mut cluster, b"k", 500), Ok(None), "missing key");
+    assert_eq!(kv.put(&mut cluster, b"k", b"1", 100), Ok(None));
+    assert_eq!(kv.get(&mut cluster, b"k", 100), Ok(some("1")));
+    assert_eq!(kv.put(&mut cluster, b"k", b"2", 100), Ok(some("1")));
+    assert_eq!(kv.get(&mut cluster, b"k", 100), Ok(some("2")));
+    assert_eq!(kv.delete(&mut cluster, b"k", 100), Ok(some("2")));
+    assert_eq!(kv.get(&mut cluster, b"k", 100), Ok(None));
+    assert_eq!(kv.delete(&mut cluster, b"k", 100), Ok(None), "delete twice");
+    assert_eq!(kv.get(&mut cluster, b"other", 100), Ok(None));
+}
+
+#[test]
+fn a_sequential_history_matches_a_plain_map() {
+    for size in [1, 3, 5] {
+        let mut cluster = KvCluster::new(size, 11);
+        let mut kv = client(1, cluster.ids());
+        let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        for i in 0u64..60 {
+            let key = [b'a' + (i * 7 % 5) as u8];
+            let value = i.to_string().into_bytes();
+            let (got, want) = match i % 3 {
+                0 => (
+                    kv.put(&mut cluster, &key, &value, 300),
+                    model.insert(key.to_vec(), value),
+                ),
+                1 => (
+                    kv.get(&mut cluster, &key, 300),
+                    model.get(&key[..]).cloned(),
+                ),
+                _ => (kv.delete(&mut cluster, &key, 300), model.remove(&key[..])),
+            };
+            assert_eq!(got, Ok(want), "size {size} step {i}");
+        }
+        ticks(&mut cluster, 20);
+        for node in cluster.ids() {
+            let store = cluster.store(node).unwrap();
+            let pairs: Vec<(Vec<u8>, Vec<u8>)> = store
+                .pairs()
+                .map(|(k, v)| (k.to_vec(), v.to_vec()))
+                .collect();
+            let want: Vec<(Vec<u8>, Vec<u8>)> = model.clone().into_iter().collect();
+            assert_eq!(pairs, want, "size {size}: {node} holds the same data");
+        }
+    }
+}
+
+#[test]
+fn committed_puts_show_up_in_get_from_every_client() {
+    let mut cluster = KvCluster::new(5, 3);
+    let mut writer = client(1, cluster.ids());
+    let mut reader = client(2, cluster.ids().into_iter().rev().collect());
+    writer.put(&mut cluster, b"x", b"from 1", 500).unwrap();
+    assert_eq!(reader.get(&mut cluster, b"x", 300), Ok(some("from 1")));
+    reader.put(&mut cluster, b"x", b"from 2", 300).unwrap();
+    assert_eq!(writer.get(&mut cluster, b"x", 300), Ok(some("from 2")));
+}
+
+#[test]
+fn a_follower_returns_the_leader_and_the_client_follows_it() {
+    let mut cluster = KvCluster::new(5, 8);
+    let leader = elect(&mut cluster);
+    ticks(&mut cluster, 10);
+    for follower in cluster.ids().into_iter().filter(|&n| n != leader) {
+        let refused = cluster.submit(follower, req(9, 1, ClientOp::Get { key: b"k".to_vec() }));
+        assert_eq!(
+            refused,
+            Err(KvError::NotLeader {
+                leader_hint: Some(leader)
+            }),
+            "{follower} names the leader"
+        );
+        // A client that only knows this follower still gets through.
+        let mut kv = client(follower.get() + 10, vec![follower]);
+        assert_eq!(kv.target(), follower);
+        kv.put(&mut cluster, b"k", b"v", 100).unwrap();
+        assert_eq!(kv.target(), leader, "redirected to the leader");
+    }
+}
+
+#[test]
+fn a_client_finds_the_new_leader_after_a_crash() {
+    let mut cluster = KvCluster::new(3, 21);
+    let mut kv = client(1, cluster.ids());
+    kv.put(&mut cluster, b"k", b"1", 500).unwrap();
+    let old = cluster.leader().unwrap();
+    assert_eq!(kv.target(), old);
+    cluster.crash(old);
+    assert_eq!(kv.put(&mut cluster, b"k", b"2", 500), Ok(some("1")));
+    assert_ne!(kv.target(), old);
+    assert_eq!(kv.get(&mut cluster, b"k", 100), Ok(some("2")));
+}
+
+#[test]
+fn the_same_request_twice_in_the_log_is_applied_once() {
+    let mut cluster = KvCluster::new(3, 2);
+    let leader = elect(&mut cluster);
+    let put = req(
+        1,
+        1,
+        ClientOp::Put {
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+        },
+    );
+    let first = cluster.submit(leader, put.clone()).unwrap();
+    let second = cluster.submit(leader, put.clone()).unwrap();
+    assert_ne!(first.index, second.index, "both copies are in the log");
+    assert_eq!(settle(&mut cluster, &first, 100), Poll::Done(None));
+    assert_eq!(
+        settle(&mut cluster, &second, 100),
+        Poll::Done(None),
+        "same answer"
+    );
+    assert_eq!(copies(&cluster, leader, put.id), 2);
+    assert_eq!(cluster.store(leader).unwrap().last_seq(ClientId::new(1)), 1);
+}
+
+#[test]
+fn a_retry_after_a_leader_change_is_applied_once_with_the_first_answer() {
+    for seed in 0..10 {
+        let mut cluster = KvCluster::new(3, seed);
+        let mut other = client(2, cluster.ids());
+        other.put(&mut cluster, b"k", b"x", 500).unwrap();
+        let old = cluster.leader().unwrap();
+
+        // Client 1 deletes k. The delete commits but the answer never reaches it.
+        let delete = req(1, 1, ClientOp::Delete { key: b"k".to_vec() });
+        let ticket = cluster.submit(old, delete.clone()).unwrap();
+        assert_eq!(settle(&mut cluster, &ticket, 100), Poll::Done(some("x")));
+
+        // Someone else writes k again, then the leader dies.
+        other.put(&mut cluster, b"k", b"y", 300).unwrap();
+        cluster.crash(old);
+
+        // Client 1 times out and sends the same delete to another node.
+        let retry_at = cluster.ids().into_iter().find(|&n| n != old).unwrap();
+        let retry = submit(&mut cluster, retry_at, &delete);
+        assert_ne!(retry.node, old);
+        assert_eq!(
+            settle(&mut cluster, &retry, 300),
+            Poll::Done(some("x")),
+            "seed {seed}: the retry gets the first answer back"
+        );
+        assert_eq!(copies(&cluster, retry.node, delete.id), 2, "seed {seed}");
+        assert_eq!(
+            other.get(&mut cluster, b"k", 300),
+            Ok(some("y")),
+            "seed {seed}: the retry did not delete the newer value"
+        );
+
+        // The old leader comes back and agrees.
+        cluster.restart(old);
+        ticks(&mut cluster, 60);
+        assert_eq!(cluster.store(old).unwrap().get(b"k"), Some(&b"y"[..]));
+    }
+}
+
+#[test]
+fn a_client_retrying_through_redirects_never_applies_twice() {
+    for seed in 0..10 {
+        let mut cluster = KvCluster::new(5, seed + 100);
+        let leader = elect(&mut cluster);
+        ticks(&mut cluster, 10);
+        // Every node gets the same put once, as a client retrying everywhere would.
+        let put = req(
+            7,
+            1,
+            ClientOp::Put {
+                key: b"n".to_vec(),
+                value: b"1".to_vec(),
+            },
+        );
+        let mut tickets = Vec::new();
+        for node in cluster.ids() {
+            tickets.push(submit(&mut cluster, node, &put));
+        }
+        for ticket in &tickets {
+            assert_eq!(settle(&mut cluster, ticket, 300), Poll::Done(None));
+        }
+        assert_eq!(copies(&cluster, leader, put.id), 5);
+        let mut kv = client(8, cluster.ids());
+        assert_eq!(kv.get(&mut cluster, b"n", 300), Ok(some("1")));
+    }
+}
+
+#[test]
+fn a_cut_off_old_leader_never_serves_a_stale_read() {
+    for seed in 0..10 {
+        let mut cluster = KvCluster::new(5, seed + 40);
+        let mut writer = client(1, cluster.ids());
+        writer.put(&mut cluster, b"k", b"old", 500).unwrap();
+        ticks(&mut cluster, 20);
+        let old = cluster.leader().unwrap();
+        let rest: Vec<NodeId> = cluster.ids().into_iter().filter(|&n| n != old).collect();
+        cluster.net_mut().set_partition(&[old], &rest, true);
+
+        // The majority moves on and commits a newer value.
+        let mut majority_client = client(2, rest.clone());
+        assert_eq!(
+            majority_client.put(&mut cluster, b"k", b"new", 500),
+            Ok(some("old"))
+        );
+        assert_eq!(cluster.raft().node(old).unwrap().role(), Role::Leader);
+        assert_eq!(
+            cluster.store(old).unwrap().get(b"k"),
+            Some(&b"old"[..]),
+            "seed {seed}: the old leader's own state is stale"
+        );
+
+        // A read sent straight to the old leader is accepted but never answered.
+        let read = req(3, 1, ClientOp::Get { key: b"k".to_vec() });
+        let stuck = cluster.submit(old, read).unwrap();
+        for _ in 0..200 {
+            assert_eq!(cluster.poll(&stuck), Poll::Pending, "seed {seed}");
+            cluster.tick();
+        }
+
+        // A client that starts at the old leader gives up on it and reads
+        // the new value from the majority.
+        let mut order = vec![old];
+        order.extend(&rest);
+        let mut reader = client(4, order);
+        assert_eq!(
+            reader.get(&mut cluster, b"k", 500),
+            Ok(some("new")),
+            "seed {seed}"
+        );
+        assert_ne!(reader.target(), old);
+
+        // After the partition heals, every read sees the newest value.
+        cluster.net_mut().set_partition(&[old], &rest, false);
+        assert_eq!(settle(&mut cluster, &stuck, 300), Poll::Lost);
+        ticks(&mut cluster, 30);
+        assert_eq!(cluster.store(old).unwrap().get(b"k"), Some(&b"new"[..]));
+        let mut late = client(5, vec![old]);
+        assert_eq!(
+            late.get(&mut cluster, b"k", 300),
+            Ok(some("new")),
+            "seed {seed}"
+        );
+    }
+}
+
+#[test]
+fn reads_during_a_minority_partition_see_every_finished_write() {
+    for seed in 0..10 {
+        let mut cluster = KvCluster::new(5, seed + 70);
+        let ids = cluster.ids();
+        let mut kv = client(1, ids.clone());
+        kv.put(&mut cluster, b"c", b"0", 500).unwrap();
+        let leader = cluster.leader().unwrap();
+        // Cut the leader and one follower off from the other three.
+        let follower = *ids.iter().find(|&&n| n != leader).unwrap();
+        let minority = [leader, follower];
+        let majority: Vec<NodeId> = ids
+            .iter()
+            .copied()
+            .filter(|n| !minority.contains(n))
+            .collect();
+        cluster.net_mut().set_partition(&minority, &majority, true);
+        for i in 1..=5u32 {
+            let value = i.to_string();
+            kv.put(&mut cluster, b"c", value.as_bytes(), 1000).unwrap();
+            assert_eq!(
+                kv.get(&mut cluster, b"c", 1000),
+                Ok(some(&value)),
+                "seed {seed} write {i}"
+            );
+        }
+        cluster.net_mut().set_partition(&minority, &majority, false);
+        let mut fresh = client(2, minority.to_vec());
+        assert_eq!(
+            fresh.get(&mut cluster, b"c", 1000),
+            Ok(some("5")),
+            "seed {seed}"
+        );
+    }
+}
+
+/// Raft safety rules, checked while the workload runs.
+#[derive(Default)]
+struct RaftChecker {
+    /// First node seen leading each term.
+    leaders: BTreeMap<u64, NodeId>,
+    /// Longest committed prefix seen so far.
+    committed: Vec<ballot::log::Entry>,
+}
+
+impl RaftChecker {
+    fn check(&mut self, cluster: &KvCluster, full: bool) {
+        let raft = cluster.raft();
+        for node in raft.nodes() {
+            // A committed entry never changes, and all nodes agree on it.
+            let applied = node.applied();
+            let common = applied.len().min(self.committed.len());
+            assert_eq!(
+                applied[..common],
+                self.committed[..common],
+                "{} changed a committed entry",
+                node.id()
+            );
+            if applied.len() > self.committed.len() {
+                self.committed = applied.to_vec();
+            }
+            if !cluster.is_down(node.id()) {
+                let store = cluster.store(node.id()).unwrap();
+                assert_eq!(store.last_applied(), node.last_applied(), "store keeps up");
+                if node.role() == Role::Leader {
+                    let first = *self.leaders.entry(node.term().get()).or_insert(node.id());
+                    assert_eq!(first, node.id(), "two leaders in term {}", node.term());
+                }
+            }
+        }
+        if !full {
+            return;
+        }
+        // Log matching: equal index and term means equal prefixes.
+        let logs: Vec<_> = raft.nodes().iter().map(|n| n.log().unwrap()).collect();
+        for (a, left) in logs.iter().enumerate() {
+            for right in &logs[a + 1..] {
+                let common = left.len().min(right.len());
+                if let Some(k) = (0..common).rev().find(|&k| left[k].term == right[k].term) {
+                    assert_eq!(left[..=k], right[..=k], "logs share a term, not a prefix");
+                }
+            }
+        }
+    }
+}
+
+/// One client request as the client saw it.
+struct Call {
+    id: RequestId,
+    op: ClientOp,
+    invoked: u64,
+    answered: Option<(u64, Option<Vec<u8>>)>,
+}
+
+/// SplitMix64, so every seed replays the same workload.
+fn next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Checks a finished history against the committed log.
+///
+/// Reads and writes all go through the log, so the log order is the
+/// order the store answered in. The history is linearizable with that
+/// order as witness when (1) replaying the log through a plain map with
+/// first-copy-wins dedup gives every answer the client saw, and (2) a call
+/// that finished before another started sits earlier in the log.
+fn check_linearizable(calls: &[Call], log: &[ballot::log::Entry]) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut last_seq: BTreeMap<ClientId, u64> = BTreeMap::new();
+    let mut placed: BTreeMap<RequestId, (usize, Option<Vec<u8>>)> = BTreeMap::new();
+    for (position, entry) in log.iter().enumerate() {
+        let Command::Client { id, op } = &entry.command else {
+            continue;
+        };
+        let seen = last_seq.entry(id.client).or_insert(0);
+        if id.seq <= *seen {
+            continue;
+        }
+        assert_eq!(id.seq, *seen + 1, "{id} skipped a sequence number");
+        *seen = id.seq;
+        let answer = match op {
+            ClientOp::Get { key } => model.get(key).cloned(),
+            ClientOp::Put { key, value } => model.insert(key.clone(), value.clone()),
+            ClientOp::Delete { key } => model.remove(key),
+        };
+        placed.insert(*id, (position, answer));
+    }
+    let mut finished: Vec<(u64, usize)> = Vec::new();
+    for call in calls {
+        let (_, answer) = call.answered.as_ref().expect("every call finishes");
+        let (position, want) = placed
+            .get(&call.id)
+            .unwrap_or_else(|| panic!("{} answered but not committed", call.id));
+        assert_eq!(
+            answer, want,
+            "{} {:?} got the wrong answer",
+            call.id, call.op
+        );
+        finished.push((call.answered.as_ref().unwrap().0, *position));
+    }
+    finished.sort();
+    for call in calls {
+        let position = placed[&call.id].0;
+        let before = finished.partition_point(|&(at, _)| at < call.invoked);
+        if let Some(&(at, earlier)) = finished[..before].iter().max_by_key(|f| f.1) {
+            assert!(
+                earlier < position,
+                "{} started after a call that finished at tick {at} but sits before it",
+                call.id
+            );
+        }
+    }
+    model
+}
+
+fn workload(size: usize, seed: u64) {
+    let ctx = format!("size {size} seed {seed}");
+    let mut cluster = KvCluster::new(size, seed);
+    let ids = cluster.ids();
+    let mut rng = seed ^ 0x6b76;
+    let mut raft = RaftChecker::default();
+    assert!(cluster.net_mut().set_drop_per_thousand(80));
+    assert!(cluster.net_mut().set_delay_range(0, 3));
+    cluster.net_mut().set_reorder_same_tick(true);
+    let mut clients: Vec<KvClient> = (0..4u64)
+        .map(|n| {
+            let order = (0..size).map(|k| ids[(k + n as usize) % size]).collect();
+            client(n + 1, order)
+        })
+        .collect();
+    let mut calls: Vec<Call> = Vec::new();
+    let mut open: Vec<Option<usize>> = vec![None; clients.len()];
+    let keys: [&[u8]; 3] = [b"a", b"b", b"c"];
+
+    let mut run =
+        |cluster: &mut KvCluster, raft: &mut RaftChecker, t: u64, rng: &mut u64, start: bool| {
+            for (c, kv) in clients.iter_mut().enumerate() {
+                if start && open[c].is_none() && next(rng).is_multiple_of(3) {
+                    let key = keys[next(rng) as usize % keys.len()].to_vec();
+                    let op = match next(rng) % 5 {
+                        0 | 1 => ClientOp::Get { key },
+                        2 | 3 => ClientOp::Put {
+                            key,
+                            value: format!("{}-{t}", kv.id()).into_bytes(),
+                        },
+                        _ => ClientOp::Delete { key },
+                    };
+                    let id = kv.begin(op.clone());
+                    open[c] = Some(calls.len());
+                    calls.push(Call {
+                        id,
+                        op,
+                        invoked: t,
+                        answered: None,
+                    });
+                }
+            }
+            for (c, kv) in clients.iter_mut().enumerate() {
+                if let Some(answer) = kv.step(cluster) {
+                    let call = open[c].take().expect("a call was open");
+                    calls[call].answered = Some((t, answer));
+                }
+            }
+            cluster.tick();
+            raft.check(cluster, t.is_multiple_of(10));
+            open.iter().any(Option::is_some)
+        };
+
+    for t in 0..1500u64 {
+        if t % 100 == 0 {
+            cluster.net_mut().set_partition(&ids, &ids, false);
+            for &node in &ids {
+                cluster.restart(node);
+            }
+            let pick = ids[next(&mut rng) as usize % size];
+            match next(&mut rng) % 4 {
+                0 => {}
+                1 => {
+                    let rest: Vec<NodeId> = ids.iter().copied().filter(|&n| n != pick).collect();
+                    cluster.net_mut().set_partition(&[pick], &rest, true);
+                }
+                2 => {
+                    let at = next(&mut rng) as usize % size;
+                    let minority: Vec<NodeId> =
+                        (0..size / 2).map(|k| ids[(at + k) % size]).collect();
+                    let majority: Vec<NodeId> = ids
+                        .iter()
+                        .copied()
+                        .filter(|n| !minority.contains(n))
+                        .collect();
+                    cluster.net_mut().set_partition(&minority, &majority, true);
+                }
+                _ => cluster.crash(pick),
+            }
+        }
+        if t % 100 == 50 && next(&mut rng).is_multiple_of(2) {
+            // Sometimes take down whoever leads right now.
+            if let Some(leader) = cluster.leader() {
+                cluster.crash(leader);
+            }
+        }
+        run(&mut cluster, &mut raft, t, &mut rng, true);
+    }
+
+    // Heal everything and let every open call finish.
+    cluster.net_mut().set_partition(&ids, &ids, false);
+    assert!(cluster.net_mut().set_drop_per_thousand(0));
+    cluster.net_mut().set_delay(0);
+    for &node in &ids {
+        cluster.restart(node);
+    }
+    let mut t = 1500;
+    while run(&mut cluster, &mut raft, t, &mut rng, false) {
+        t += 1;
+        assert!(t < 6000, "{ctx}: calls never finished");
+    }
+    for _ in 0..100 {
+        run(&mut cluster, &mut raft, t, &mut rng, false);
+        t += 1;
+    }
+
+    let answered = calls.iter().filter(|c| c.answered.is_some()).count();
+    assert_eq!(answered, calls.len(), "{ctx}");
+    assert!(calls.len() > 100, "{ctx}: only {} calls ran", calls.len());
+    let leader = cluster.leader().expect("a leader after healing");
+    let log = cluster.raft().node(leader).unwrap().applied().to_vec();
+    let model = check_linearizable(&calls, &log);
+    for node in &ids {
+        let store = cluster.store(*node).unwrap();
+        let pairs: Vec<(Vec<u8>, Vec<u8>)> = store
+            .pairs()
+            .map(|(k, v)| (k.to_vec(), v.to_vec()))
+            .collect();
+        let want: Vec<(Vec<u8>, Vec<u8>)> = model.clone().into_iter().collect();
+        assert_eq!(pairs, want, "{ctx}: {node} matches the reference map");
+    }
+}
+
+#[test]
+fn three_node_workloads_stay_linearizable_under_faults() {
+    for seed in 0..20 {
+        workload(3, seed);
+    }
+}
+
+#[test]
+fn five_node_workloads_stay_linearizable_under_faults() {
+    for seed in 0u64..15 {
+        workload(5, seed.wrapping_mul(0x2545_f491).wrapping_add(7));
+    }
+}
+
+#[test]
+fn the_checker_catches_a_stale_read() {
+    let id = |seq| RequestId {
+        client: ClientId::new(1),
+        seq,
+    };
+    let entry = |index: u64, seq, op| {
+        ballot::log::Entry::new(
+            ballot::types::LogIndex::new(index),
+            ballot::types::Term::new(1),
+            Command::Client { id: id(seq), op },
+        )
+    };
+    let put = ClientOp::Put {
+        key: b"k".to_vec(),
+        value: b"v".to_vec(),
+    };
+    let get = ClientOp::Get { key: b"k".to_vec() };
+    let log = [entry(1, 1, put.clone()), entry(2, 2, get.clone())];
+    let calls = |read: Option<Vec<u8>>| {
+        vec![
+            Call {
+                id: id(1),
+                op: put.clone(),
+                invoked: 0,
+                answered: Some((5, None)),
+            },
+            Call {
+                id: id(2),
+                op: get.clone(),
+                invoked: 6,
+                answered: Some((9, read)),
+            },
+        ]
+    };
+    check_linearizable(&calls(some("v")), &log);
+    let stale = std::panic::catch_unwind(|| check_linearizable(&calls(None), &log));
+    assert!(stale.is_err(), "a read that misses a finished write fails");
+
+    // Answers that match the log are still wrong if the log order breaks
+    // real time: here the read sits before a write that finished first.
+    let reader = RequestId {
+        client: ClientId::new(2),
+        seq: 1,
+    };
+    let reordered = [
+        ballot::log::Entry::new(
+            ballot::types::LogIndex::new(1),
+            ballot::types::Term::new(1),
+            Command::Client {
+                id: reader,
+                op: get.clone(),
+            },
+        ),
+        entry(2, 1, put.clone()),
+    ];
+    let mut history = calls(None);
+    history[1].id = reader;
+    let out_of_order = std::panic::catch_unwind(|| check_linearizable(&history, &reordered));
+    assert!(out_of_order.is_err(), "real-time order is enforced");
+}
