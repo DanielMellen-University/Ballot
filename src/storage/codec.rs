@@ -151,7 +151,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn write_op(w: &mut Writer, op: &ClientOp) {
+pub(crate) fn write_op(w: &mut Writer, op: &ClientOp) {
     match op {
         ClientOp::Get { key } => w.u8(0).bytes(key),
         ClientOp::Put { key, value } => w.u8(1).bytes(key).bytes(value),
@@ -159,7 +159,7 @@ fn write_op(w: &mut Writer, op: &ClientOp) {
     };
 }
 
-fn read_op(r: &mut Reader) -> Option<ClientOp> {
+pub(crate) fn read_op(r: &mut Reader) -> Option<ClientOp> {
     Some(match r.u8()? {
         0 => ClientOp::Get { key: r.bytes()? },
         1 => ClientOp::Put {

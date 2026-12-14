@@ -9,12 +9,13 @@
 use std::fmt;
 
 use crate::election::{RequestVote, RequestVoteReply};
-use crate::log::Entry;
+use crate::kv::KvRequest;
+use crate::log::{ClientId, Entry, RequestId};
 use crate::raft::{
     AppendEntries, AppendEntriesReply, InstallSnapshot, InstallSnapshotReply, RaftMessage,
 };
 use crate::sim_network::Message;
-use crate::storage::codec::{Reader, Writer, decode_entry, encode_entry};
+use crate::storage::codec::{Reader, Writer, decode_entry, encode_entry, read_op, write_op};
 use crate::storage::{Snapshot, SnapshotMeta};
 use crate::types::{LogIndex, NodeId, Term};
 
@@ -262,11 +263,36 @@ const TAG_APPEND_ENTRIES_REPLY: u8 = 4;
 const TAG_INSTALL_SNAPSHOT: u8 = 5;
 const TAG_INSTALL_SNAPSHOT_REPLY: u8 = 6;
 
+const TAG_REQUEST: u8 = 10;
+const TAG_LOCAL_READ: u8 = 11;
+const TAG_REPLY: u8 = 12;
+
+/// How a node answers a client's request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientReply {
+    /// The request committed. Carries the value a get read, or the value a
+    /// put replaced or a delete removed. §None§ means the key was missing.
+    Done(Option<Vec<u8>>),
+    /// This node does not lead. Carries the leader it knows, if any.
+    NotLeader { leader: Option<NodeId> },
+    /// The request was lost to a leader change or took too long. Send it
+    /// again with the same id; the store applies it once.
+    Retry,
+}
+
 /// What one frame on a connection holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
     /// A Raft message from one node to another.
     Raft(Message<RaftMessage>),
+    /// A client request. The node answers with a [§Frame::Reply§] on the
+    /// same connection.
+    Request(KvRequest),
+    /// A read of one key from the node's own applied state, with no check
+    /// that the node still leads. Answered with a [§Frame::Reply§].
+    LocalRead(Vec<u8>),
+    /// A node's answer to a request or local read.
+    Reply(ClientReply),
 }
 
 /// Turns a frame into the bytes that go inside a length-prefixed frame.
@@ -291,6 +317,25 @@ pub fn encode(frame: &Frame) -> Vec<u8> {
                 RaftMessage::InstallSnapshot(m) => put_install_snapshot(&mut w, m),
                 RaftMessage::InstallSnapshotReply(m) => put_install_snapshot_reply(&mut w, m),
             }
+        }
+        Frame::Request(request) => {
+            w.u8(TAG_REQUEST)
+                .u64(request.id.client.get())
+                .u64(request.id.seq);
+            write_op(&mut w, &request.op);
+        }
+        Frame::LocalRead(key) => {
+            w.u8(TAG_LOCAL_READ).bytes(key);
+        }
+        Frame::Reply(reply) => {
+            w.u8(TAG_REPLY);
+            match reply {
+                ClientReply::Done(None) => w.u8(0),
+                ClientReply::Done(Some(value)) => w.u8(1).bytes(value),
+                ClientReply::NotLeader { leader: None } => w.u8(2),
+                ClientReply::NotLeader { leader: Some(id) } => w.u8(3).u64(id.get()),
+                ClientReply::Retry => w.u8(4),
+            };
         }
     }
     w.0
@@ -320,6 +365,25 @@ pub fn decode(bytes: &[u8]) -> Result<Frame> {
             };
             Frame::Raft(Message { from, to, payload })
         }
+        TAG_REQUEST => {
+            let id = RequestId {
+                client: ClientId::new(c.u64()?),
+                seq: c.u64()?,
+            };
+            let op = read_op(&mut c.0).ok_or(WireError::Truncated)?;
+            Frame::Request(KvRequest { id, op })
+        }
+        TAG_LOCAL_READ => Frame::LocalRead(c.bytes()?),
+        TAG_REPLY => Frame::Reply(match c.u8()? {
+            0 => ClientReply::Done(None),
+            1 => ClientReply::Done(Some(c.bytes()?)),
+            2 => ClientReply::NotLeader { leader: None },
+            3 => ClientReply::NotLeader {
+                leader: Some(c.node()?),
+            },
+            4 => ClientReply::Retry,
+            other => return Err(WireError::UnknownTag(other)),
+        }),
         other => return Err(WireError::UnknownTag(other)),
     };
     c.finish()?;
@@ -652,6 +716,59 @@ mod tests {
             let mut bytes = encode(&one_of_each()[0]);
             bytes[0] = tag;
             assert_eq!(decode(&bytes), Err(WireError::UnknownTag(tag)));
+        }
+    }
+
+    fn client_frames() -> Vec<Frame> {
+        let id = RequestId {
+            client: ClientId::new(9),
+            seq: 2,
+        };
+        let ops = [
+            ClientOp::Get { key: b"a".to_vec() },
+            ClientOp::Put {
+                key: b"a".to_vec(),
+                value: b"".to_vec(),
+            },
+            ClientOp::Delete { key: b"a".to_vec() },
+        ];
+        let mut frames: Vec<Frame> = ops
+            .into_iter()
+            .map(|op| Frame::Request(KvRequest { id, op }))
+            .collect();
+        frames.push(Frame::LocalRead(b"key".to_vec()));
+        frames.extend(
+            [
+                ClientReply::Done(None),
+                ClientReply::Done(Some(b"v".to_vec())),
+                ClientReply::NotLeader { leader: None },
+                ClientReply::NotLeader {
+                    leader: Some(NodeId::new(2)),
+                },
+                ClientReply::Retry,
+            ]
+            .map(Frame::Reply),
+        );
+        frames
+    }
+
+    #[test]
+    fn client_frames_round_trip() {
+        for frame in client_frames() {
+            assert_eq!(decode(&encode(&frame)), Ok(frame));
+        }
+    }
+
+    #[test]
+    fn client_frames_cut_anywhere_never_decode() {
+        for frame in client_frames() {
+            let bytes = encode(&frame);
+            for cut in 0..bytes.len() {
+                assert!(decode(&bytes[..cut]).is_err(), "cut at {cut} of {frame:?}");
+            }
+            let mut long = bytes;
+            long.push(0);
+            assert!(decode(&long).is_err());
         }
     }
 
