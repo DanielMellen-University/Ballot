@@ -352,20 +352,20 @@ impl<S: Storage> Raft<S> {
     pub fn new(node: Node<S>, peers: Vec<NodeId>, seed: u64) -> Result<Self, StorageError> {
         let mut members: BTreeSet<NodeId> = peers.into_iter().collect();
         members.insert(node.id());
-        Self::with_members(node, members, seed)
+        Self::from_members(node, members, seed)
     }
 
     /// A node that is about to join a running cluster. It starts with no
     /// members, not even itself, so it never campaigns. It learns the real
     /// list from the leader's log entries or snapshot.
     pub fn joining(node: Node<S>, seed: u64) -> Result<Self, StorageError> {
-        Self::with_members(node, BTreeSet::new(), seed)
+        Self::from_members(node, BTreeSet::new(), seed)
     }
 
     /// Open a node whose storage may already hold a snapshot and log. The
     /// members come from the snapshot or `initial`, then from the latest
     /// Membership entry in the log.
-    fn with_members(
+    pub fn from_members(
         node: Node<S>,
         initial: BTreeSet<NodeId>,
         seed: u64,
@@ -1311,6 +1311,10 @@ impl<S: Storage> Raft<S> {
         if !promoted.is_empty() {
             return Ok(promoted);
         }
+        if self.role() != Role::Leader {
+            // That commit was the last thing a removed leader had to do.
+            return Ok(Vec::new());
+        }
         if behind {
             return Ok(vec![self.append_to(from)?]);
         }
@@ -1500,6 +1504,46 @@ impl<S: Reopen> RaftCluster<S> {
         Ok(())
     }
 
+    /// Add a node that is not a member yet. It sits on the network and
+    /// ticks, but it never campaigns until a Membership entry adds it. Start
+    /// that with [`RaftCluster::add_server`]. Ids must be new.
+    pub fn add_node(&mut self, id: NodeId, store: S) -> Result<(), StorageError> {
+        assert!(self.node(id).is_none(), "{id} is already in the cluster");
+        let seed = self.seed ^ id.get();
+        let mut raft = Raft::joining(Node::open(id, store)?, seed)?;
+        raft.set_read_check(self.read_check);
+        self.nodes.push(raft);
+        Ok(())
+    }
+
+    /// Ask the current leader to add `id`, which must already be here from
+    /// [`RaftCluster::add_node`]. The change finishes later, once the new
+    /// node has caught up and the entry commits. See [`Raft::add_server`].
+    pub fn add_server(&mut self, id: NodeId) -> Result<(), ChangeError> {
+        self.change(|leader| leader.add_server(id))
+    }
+
+    /// Ask the current leader to remove `id`. See [`Raft::remove_server`].
+    pub fn remove_server(&mut self, id: NodeId) -> Result<(), ChangeError> {
+        self.change(|leader| leader.remove_server(id))
+    }
+
+    fn change(
+        &mut self,
+        start: impl FnOnce(&mut Raft<S>) -> Result<Outbox, ChangeError>,
+    ) -> Result<(), ChangeError> {
+        let leader = self
+            .leader()
+            .ok_or(ChangeError::NotLeader { leader: None })?;
+        let node = self
+            .node_mut(leader)
+            .ok_or(ChangeError::NotLeader { leader: None })?;
+        for message in start(node)? {
+            self.net.send(message.from, message.to, message.payload);
+        }
+        Ok(())
+    }
+
     /// Set how every node confirms reads, now and after restarts.
     pub fn set_read_check(&mut self, check: ReadCheck) {
         self.read_check = check;
@@ -1525,11 +1569,11 @@ impl<S: Reopen> RaftCluster<S> {
             return;
         };
         let old = self.nodes.remove(position);
-        let peers = old.peers().to_vec();
+        let initial = old.initial_members().clone();
         let store = old.into_storage().reopen().expect("reopen storage");
         let node = Node::open(id, store).expect("load term and vote");
         let seed = self.seed ^ self.net.now();
-        let mut raft = Raft::new(node, peers, seed).expect("load snapshot");
+        let mut raft = Raft::from_members(node, initial, seed).expect("load snapshot");
         raft.set_read_check(self.read_check);
         self.nodes.insert(position, raft);
     }
