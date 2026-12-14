@@ -4,6 +4,7 @@
 //! TCP gives a stream with no message boundaries, so every message the
 //! transport sends is wrapped in one of these.
 
+use std::fmt;
 use std::io::{self, Read, Write};
 
 /// Largest payload a frame may carry. A snapshot is sent in one frame, so
@@ -54,6 +55,69 @@ pub fn read_frame<R: Read>(input: &mut R) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(payload))
 }
 
+/// A frame header named a payload over [`MAX_FRAME`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameTooLarge {
+    pub len: usize,
+}
+
+impl fmt::Display for FrameTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "frame of {} bytes is over the size limit", self.len)
+    }
+}
+
+impl std::error::Error for FrameTooLarge {}
+
+/// Collects bytes as they arrive and hands back whole frames.
+///
+/// A socket read can return half a frame, or three frames and the start of
+/// a fourth. The decoder keeps what it has until a frame is complete, so a
+/// reader that wakes up on a timeout loses nothing.
+#[derive(Debug, Default)]
+pub struct FrameDecoder {
+    buf: Vec<u8>,
+    start: usize,
+}
+
+impl FrameDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds bytes read from the stream.
+    pub fn push(&mut self, bytes: &[u8]) {
+        if self.start > 0 && self.start == self.buf.len() {
+            self.buf.clear();
+            self.start = 0;
+        }
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// Takes the next whole frame, or `None` when more bytes are needed.
+    pub fn next_frame(&mut self) -> Result<Option<Vec<u8>>, FrameTooLarge> {
+        let rest = &self.buf[self.start..];
+        let Some(header) = rest.first_chunk::<4>() else {
+            return Ok(None);
+        };
+        let len = u32::from_le_bytes(*header) as usize;
+        if len > MAX_FRAME {
+            return Err(FrameTooLarge { len });
+        }
+        let Some(payload) = rest.get(4..4 + len) else {
+            return Ok(None);
+        };
+        let payload = payload.to_vec();
+        self.start += 4 + len;
+        Ok(Some(payload))
+    }
+
+    /// Bytes held that are not part of a returned frame yet.
+    pub fn buffered(&self) -> usize {
+        self.buf.len() - self.start
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,5 +158,61 @@ mod tests {
         write_frame(&mut wire, &[9; 258]).unwrap();
         assert_eq!(&wire[..4], &[2, 1, 0, 0]);
         assert_eq!(wire.len(), 262);
+    }
+
+    fn wire(frames: &[&[u8]]) -> Vec<u8> {
+        let mut wire = Vec::new();
+        for frame in frames {
+            write_frame(&mut wire, frame).unwrap();
+        }
+        wire
+    }
+
+    #[test]
+    fn the_decoder_returns_frames_fed_one_byte_at_a_time() {
+        let wire = wire(&[b"alpha", b"", b"gamma"]);
+        let mut decoder = FrameDecoder::new();
+        let mut got = Vec::new();
+        for byte in &wire {
+            decoder.push(std::slice::from_ref(byte));
+            while let Some(frame) = decoder.next_frame().unwrap() {
+                got.push(frame);
+            }
+        }
+        assert_eq!(got, [b"alpha".to_vec(), b"".to_vec(), b"gamma".to_vec()]);
+        assert_eq!(decoder.buffered(), 0);
+    }
+
+    #[test]
+    fn the_decoder_splits_frames_that_arrive_together() {
+        let mut decoder = FrameDecoder::new();
+        decoder.push(&wire(&[b"a", b"bb", b"ccc"]));
+        assert_eq!(decoder.next_frame().unwrap().unwrap(), b"a");
+        assert_eq!(decoder.next_frame().unwrap().unwrap(), b"bb");
+        assert_eq!(decoder.next_frame().unwrap().unwrap(), b"ccc");
+        assert_eq!(decoder.next_frame().unwrap(), None);
+    }
+
+    #[test]
+    fn the_decoder_waits_for_the_rest_of_a_frame() {
+        let wire = wire(&[b"hello"]);
+        let mut decoder = FrameDecoder::new();
+        decoder.push(&wire[..6]);
+        assert_eq!(decoder.next_frame().unwrap(), None);
+        assert_eq!(decoder.buffered(), 6);
+        decoder.push(&wire[6..]);
+        assert_eq!(decoder.next_frame().unwrap().unwrap(), b"hello");
+    }
+
+    #[test]
+    fn the_decoder_refuses_an_oversized_length() {
+        let mut decoder = FrameDecoder::new();
+        decoder.push(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            decoder.next_frame(),
+            Err(FrameTooLarge {
+                len: u32::MAX as usize
+            })
+        );
     }
 }
