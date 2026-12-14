@@ -526,7 +526,7 @@ impl<S: Storage> Raft<S> {
     /// the log entries it covers. Only applied entries can be folded in,
     /// and the snapshot's term must match the log, so a snapshot always
     /// holds committed state.
-    pub fn compact(&mut self, snapshot: Snapshot) -> Result<(), CompactError> {
+    pub fn compact(&mut self, mut snapshot: Snapshot) -> Result<(), CompactError> {
         let meta = snapshot.meta;
         if meta.last_index <= self.snapshot_index {
             return Err(CompactError::Stale {
@@ -549,11 +549,28 @@ impl<S: Storage> Raft<S> {
                 snapshot: meta.last_term,
             });
         }
-        self.node.storage_mut().save_snapshot(snapshot)?;
         let folded = meta.last_index.get() - self.snapshot_index.get();
+        let members = self.members_at(&self.applied[..folded as usize]);
+        snapshot.members = members.iter().copied().collect();
+        self.node.storage_mut().save_snapshot(snapshot)?;
         self.applied.drain(..folded as usize);
         self.snapshot_index = meta.last_index;
+        self.base_members = members;
         Ok(())
+    }
+
+    /// The members after the last Membership entry in `entries`, which
+    /// must be the applied entries right after the snapshot, or the
+    /// snapshot's own members when there is none.
+    fn members_at(&self, entries: &[Entry]) -> BTreeSet<NodeId> {
+        entries
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.command {
+                Command::Membership { members } => Some(members.iter().copied().collect()),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.base_members.clone())
     }
 
     /// Leader only: highest index known to match on `peer`.
@@ -1008,11 +1025,23 @@ impl<S: Storage> Raft<S> {
         Ok(seen)
     }
 
+    /// Whether this node leads, or heard from a leader less than the
+    /// shortest election timeout ago.
+    fn has_leader(&self) -> bool {
+        match self.role() {
+            Role::Leader => true,
+            _ => self.leader.is_some() && self.elapsed < TIMEOUT_MIN,
+        }
+    }
+
     fn handle_request_vote(
         &mut self,
         request: RequestVote,
     ) -> Result<RequestVoteReply, StorageError> {
-        if request.term < self.term() {
+        // A node that has a working leader ignores vote requests, and does
+        // not even take the term. A removed node never hears of its removal
+        // and keeps campaigning, and this stops it from deposing the leader.
+        if request.term < self.term() || self.has_leader() {
             return Ok(RequestVoteReply {
                 term: self.term(),
                 granted: false,
@@ -1135,6 +1164,7 @@ impl<S: Storage> Raft<S> {
             }
         }
         if let Some(first_new) = request.entries.get(new_from) {
+            let mut config_changed = false;
             if first_new.index <= last {
                 assert!(
                     first_new.index > self.commit_index,
@@ -1142,10 +1172,17 @@ impl<S: Storage> Raft<S> {
                     first_new.index
                 );
                 self.node.storage_mut().truncate_from(first_new.index)?;
+                // A cut entry can take its configuration with it.
+                config_changed = self.config_index >= first_new.index;
             }
-            self.node
-                .storage_mut()
-                .append(&request.entries[new_from..])?;
+            let new = &request.entries[new_from..];
+            config_changed |= new
+                .iter()
+                .any(|entry| matches!(entry.command, Command::Membership { .. }));
+            self.node.storage_mut().append(new)?;
+            if config_changed {
+                self.reload_config()?;
+            }
         }
 
         let last_new = LogIndex::new(request.prev_log_index.get() + request.entries.len() as u64);
@@ -1217,10 +1254,14 @@ impl<S: Storage> Raft<S> {
         self.reroll_timeout();
         let last_index = request.snapshot.meta.last_index;
         if last_index > self.commit_index {
+            if !request.snapshot.members.is_empty() {
+                self.base_members = request.snapshot.members.iter().copied().collect();
+            }
             self.node.storage_mut().save_snapshot(request.snapshot)?;
             self.commit_index = last_index;
             self.snapshot_index = last_index;
             self.applied.clear();
+            self.reload_config()?;
         }
         Ok(InstallSnapshotReply {
             term: self.term(),
@@ -1889,6 +1930,12 @@ mod tests {
         }
     }
 
+    fn snapshot_with(index: u64, term: u64, members: &[u64]) -> Snapshot {
+        let mut snapshot = snapshot_at(index, term);
+        snapshot.members = members.iter().map(|&n| id(n)).collect();
+        snapshot
+    }
+
     /// A single node leading term 1 with `n` committed puts after its no-op.
     fn applied_leader(n: u64) -> Raft<MemStorage> {
         let (mut raft, _) = leader(0, &[], 0);
@@ -1912,7 +1959,7 @@ mod tests {
         let log: Vec<u64> = raft.log().unwrap().iter().map(|e| e.index.get()).collect();
         assert_eq!(log, [4, 5]);
         assert_eq!(raft.term_at(LogIndex::new(3)).unwrap(), Term::new(1));
-        assert_eq!(raft.snapshot().unwrap(), Some(snapshot_at(3, 1)));
+        assert_eq!(raft.snapshot().unwrap(), Some(snapshot_with(3, 1, &[1])));
 
         let index = raft.propose(Command::Noop).unwrap().index;
         assert_eq!(index, LogIndex::new(6), "indexes go on past the snapshot");
@@ -2015,7 +2062,7 @@ mod tests {
         assert_eq!(*to, id(3));
         assert_eq!(request.term, raft.term());
         assert_eq!(request.leader_id, id(1));
-        assert_eq!(request.snapshot, snapshot_at(3, 1));
+        assert_eq!(request.snapshot, snapshot_with(3, 1, &[1, 2, 3]));
 
         let done = InstallSnapshotReply {
             term: raft.term(),
@@ -2119,6 +2166,12 @@ mod tests {
     fn a_vote_after_compaction_compares_against_the_snapshot_term() {
         let mut raft = node(2, &[], 2);
         install(&mut raft, 2, snapshot_at(5, 2));
+        // Vote requests are only heard once the leader has been quiet for
+        // a full election timeout.
+        raft.set_timeout(TIMEOUT_MAX * 2);
+        for _ in 0..TIMEOUT_MIN {
+            raft.tick().unwrap();
+        }
         let ask = |raft: &mut Raft<MemStorage>, index: u64, term: u64| {
             let request = RequestVote {
                 term: Term::new(3),
@@ -2547,5 +2600,126 @@ mod tests {
         assert_eq!(raft.next_index(id(4)), None);
         assert_eq!(members_of(&raft), [1, 2, 3]);
         raft.add_server(id(5)).unwrap();
+    }
+
+    fn request_vote(raft: &mut Raft<MemStorage>, term: u64) -> RequestVoteReply {
+        let request = RequestVote {
+            term: Term::new(term),
+            candidate: id(3),
+            last_log_index: LogIndex::new(9),
+            last_log_term: Term::new(9),
+        };
+        let out = raft
+            .handle(Message {
+                from: id(3),
+                to: id(1),
+                payload: RaftMessage::RequestVote(request),
+            })
+            .unwrap();
+        match out.as_slice() {
+            [
+                Message {
+                    payload: RaftMessage::RequestVoteReply(reply),
+                    ..
+                },
+            ] => *reply,
+            other => panic!("expected one vote reply, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_follower_switches_configuration_when_the_entry_is_appended() {
+        let mut raft = node(1, &[1], 2);
+        let new = vec![config_entry(2, 1, &[1, 2, 3, 4])];
+        assert!(append(&mut raft, 1, (1, 1), new, 0).success);
+        assert_eq!(members_of(&raft), [1, 2, 3, 4]);
+        assert_eq!(raft.config_index(), LogIndex::new(2));
+        assert_eq!(raft.commit_index(), LogIndex::ZERO, "not committed yet");
+        assert_eq!(raft.peers(), [id(2), id(3), id(4)]);
+    }
+
+    #[test]
+    fn a_configuration_that_is_cut_from_the_log_is_undone() {
+        let mut raft = node(1, &[1], 2);
+        append(&mut raft, 1, (1, 1), vec![config_entry(2, 1, &[1, 2])], 0);
+        assert_eq!(members_of(&raft), [1, 2]);
+        let reply = append(&mut raft, 2, (1, 1), vec![entry(2, 2)], 0);
+        assert!(reply.success);
+        assert_eq!(members_of(&raft), [1, 2, 3], "back to the starting list");
+        assert_eq!(raft.config_index(), LogIndex::ZERO);
+    }
+
+    #[test]
+    fn a_snapshot_brings_the_members_with_it() {
+        let mut raft = Raft::joining(Node::open(id(4), MemStorage::default()).unwrap(), 3).unwrap();
+        let request = InstallSnapshot {
+            term: Term::new(2),
+            leader_id: id(2),
+            snapshot: snapshot_with(5, 2, &[1, 2, 4]),
+            round: 1,
+        };
+        raft.handle(Message {
+            from: id(2),
+            to: id(4),
+            payload: RaftMessage::InstallSnapshot(request),
+        })
+        .unwrap();
+        assert_eq!(members_of(&raft), [1, 2, 4]);
+        assert!(raft.is_member());
+    }
+
+    #[test]
+    fn compacting_saves_the_members_and_a_restart_keeps_them() {
+        let mut raft = settled_leader();
+        raft.remove_server(id(3)).unwrap();
+        reply(&mut raft, 2, true, 2);
+        raft.propose(Command::Noop).unwrap();
+        reply(&mut raft, 2, true, 3);
+        assert_eq!(raft.last_applied(), LogIndex::new(3));
+        raft.compact(snapshot_at(1, 1)).unwrap();
+        assert_eq!(
+            raft.snapshot().unwrap(),
+            Some(snapshot_with(1, 1, &[1, 2, 3]))
+        );
+        raft.compact(snapshot_at(3, 1)).unwrap();
+        assert_eq!(raft.snapshot().unwrap(), Some(snapshot_with(3, 1, &[1, 2])));
+        assert_eq!(members_of(&raft), [1, 2]);
+
+        let store = raft.into_storage();
+        let raft = Raft::new(Node::open(id(1), store).unwrap(), vec![id(2), id(3)], 9).unwrap();
+        assert_eq!(
+            members_of(&raft),
+            [1, 2],
+            "the snapshot wins over the starting list"
+        );
+        assert_eq!(ids(raft.initial_members()), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_node_with_a_working_leader_ignores_vote_requests() {
+        let mut raft = node(1, &[1], 2);
+        append(&mut raft, 1, (1, 1), vec![], 0);
+        let reply = request_vote(&mut raft, 5);
+        assert!(!reply.granted);
+        assert_eq!(reply.term, Term::new(1));
+        assert_eq!(raft.term(), Term::new(1), "the term is not taken either");
+        assert_eq!(raft.leader(), Some(id(2)));
+
+        raft.set_timeout(TIMEOUT_MAX * 2);
+        for _ in 0..TIMEOUT_MIN {
+            raft.tick().unwrap();
+        }
+        let reply = request_vote(&mut raft, 5);
+        assert!(reply.granted, "the leader has been quiet for too long");
+        assert_eq!(raft.term(), Term::new(5));
+    }
+
+    #[test]
+    fn a_leader_ignores_vote_requests_too() {
+        let mut raft = settled_leader();
+        let reply = request_vote(&mut raft, 5);
+        assert!(!reply.granted);
+        assert_eq!(raft.role(), Role::Leader);
+        assert_eq!(raft.term(), Term::new(1));
     }
 }
