@@ -80,6 +80,7 @@ fn a_snapshot_and_the_log_after_it_survive_a_reopen() {
             last_term: Term::new(1),
         },
         data: b"state".to_vec(),
+        members: vec![NodeId::new(1), NodeId::new(2), NodeId::new(4)],
     };
     {
         let mut store = DiskStorage::open(temp.path()).unwrap();
@@ -233,6 +234,7 @@ fn a_crash_between_snapshot_and_log_rewrite_finishes_on_open() {
             last_term: Term::new(1),
         },
         data: b"s".to_vec(),
+        members: Vec::new(),
     };
     {
         let mut store = DiskStorage::open(temp.path()).unwrap();
@@ -265,6 +267,7 @@ fn a_compacted_log_without_its_snapshot_is_reported() {
                     last_term: Term::new(1),
                 },
                 data: Vec::new(),
+                members: Vec::new(),
             })
             .unwrap();
     }

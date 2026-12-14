@@ -150,7 +150,11 @@ fn encode_snapshot(snapshot: &Snapshot) -> Vec<u8> {
     let mut w = Writer::default();
     w.u64(snapshot.meta.last_index.get())
         .u64(snapshot.meta.last_term.get())
-        .bytes(&snapshot.data);
+        .bytes(&snapshot.data)
+        .u64(snapshot.members.len() as u64);
+    for member in &snapshot.members {
+        w.u64(member.get());
+    }
     w.0
 }
 
@@ -161,7 +165,18 @@ fn decode_snapshot(bytes: &[u8]) -> Option<Snapshot> {
         last_term: Term::new(r.u64()?),
     };
     let data = r.bytes()?;
-    r.done().then_some(Snapshot { meta, data })
+    let mut members = Vec::new();
+    // Snapshots written before membership changes end after the data.
+    if !r.done() {
+        for _ in 0..r.u64()? {
+            members.push(NodeId::new(r.u64()?));
+        }
+    }
+    r.done().then_some(Snapshot {
+        meta,
+        data,
+        members,
+    })
 }
 
 fn encode_put(key: &[u8], value: &[u8]) -> Vec<u8> {
@@ -509,5 +524,35 @@ impl Storage for DiskStorage {
         self.replace(KV, &bytes)?;
         self.kv = open_rw(&self.dir.join(KV))?;
         self.mem.kv_replace(pairs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_snapshot_saved_without_members_still_decodes() {
+        let mut w = Writer::default();
+        w.u64(4).u64(2).bytes(b"state");
+        let snapshot = decode_snapshot(&w.0).unwrap();
+        assert_eq!(snapshot.meta.last_index, LogIndex::new(4));
+        assert_eq!(snapshot.data, b"state");
+        assert!(snapshot.members.is_empty());
+    }
+
+    #[test]
+    fn a_snapshot_with_a_cut_member_list_is_rejected() {
+        let snapshot = Snapshot {
+            meta: SnapshotMeta {
+                last_index: LogIndex::new(4),
+                last_term: Term::new(2),
+            },
+            data: b"state".to_vec(),
+            members: vec![NodeId::new(1), NodeId::new(2)],
+        };
+        let bytes = encode_snapshot(&snapshot);
+        assert_eq!(decode_snapshot(&bytes), Some(snapshot));
+        assert_eq!(decode_snapshot(&bytes[..bytes.len() - 1]), None);
     }
 }

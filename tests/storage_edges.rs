@@ -22,6 +22,7 @@ fn store_compacted_through_two() -> MemStorage {
                 last_term: Term::new(2),
             },
             data: b"state at two".to_vec(),
+            members: Vec::new(),
         })
         .unwrap();
     store

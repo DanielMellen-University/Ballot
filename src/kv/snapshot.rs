@@ -67,6 +67,7 @@ impl KvStore {
                 last_term,
             },
             data: out,
+            members: Vec::new(),
         }
     }
 
@@ -241,6 +242,7 @@ mod tests {
         let with = |data: Vec<u8>| Snapshot {
             meta: good.meta,
             data,
+            members: Vec::new(),
         };
         let mut bad_tag = good.data.clone();
         bad_tag[0] = b'X';
