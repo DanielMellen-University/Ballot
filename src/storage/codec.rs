@@ -6,7 +6,7 @@
 //! disk, from a good one.
 
 use crate::log::{ClientId, ClientOp, Command, Entry, RequestId};
-use crate::types::{LogIndex, Term};
+use crate::types::{LogIndex, NodeId, Term};
 
 /// Bytes in a record header: length then checksum.
 pub(super) const HEADER: usize = 8;
@@ -189,6 +189,12 @@ pub(super) fn encode_entry(entry: &Entry) -> Vec<u8> {
             w.u8(3).u64(id.client.get()).u64(id.seq);
             write_op(&mut w, op);
         }
+        Command::Membership { members } => {
+            w.u8(4).u64(members.len() as u64);
+            for member in members {
+                w.u64(member.get());
+            }
+        }
     }
     w.0
 }
@@ -214,6 +220,14 @@ pub(super) fn decode_entry(bytes: &[u8]) -> Option<Entry> {
                 id,
                 op: read_op(&mut r)?,
             }
+        }
+        4 => {
+            let count = r.u64()?;
+            let mut members = Vec::new();
+            for _ in 0..count {
+                members.push(NodeId::new(r.u64()?));
+            }
+            Command::Membership { members }
         }
         _ => return None,
     };
@@ -258,6 +272,10 @@ mod tests {
                 id,
                 op: ClientOp::Delete { key: b"a".to_vec() },
             },
+            Command::Membership {
+                members: vec![NodeId::new(1), NodeId::new(2), NodeId::new(5)],
+            },
+            Command::Membership { members: vec![] },
         ];
         for (n, command) in commands.into_iter().enumerate() {
             let entry = Entry::new(LogIndex::new(n as u64 + 1), Term::new(9), command);

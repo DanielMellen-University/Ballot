@@ -116,7 +116,7 @@ impl KvStore {
         );
         self.last_applied = entry.index;
         match &entry.command {
-            Command::Noop => Applied::Plain,
+            Command::Noop | Command::Membership { .. } => Applied::Plain,
             Command::Put { key, value } => {
                 self.data.insert(key.clone(), value.clone());
                 Applied::Plain

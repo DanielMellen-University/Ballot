@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::types::{LogIndex, Term};
+use crate::types::{LogIndex, NodeId, Term};
 
 /// Identifies one client, so the store can spot a request it has already
 /// applied when the client sends it again.
@@ -67,6 +67,12 @@ pub enum Command {
     /// the second time. Reads go through the log too, which places them
     /// in one order with every write.
     Client { id: RequestId, op: ClientOp },
+    /// The full list of cluster members after a membership change, sorted.
+    /// A node uses it as soon as the entry is in its log, committed or not.
+    /// Only [`crate::raft::Raft::add_server`] and
+    /// [`crate::raft::Raft::remove_server`] append these, one member
+    /// apart from the previous list.
+    Membership { members: Vec<NodeId> },
 }
 
 /// One entry in the log: the term it was created in, its position and the
