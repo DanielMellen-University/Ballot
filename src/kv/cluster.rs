@@ -61,6 +61,7 @@ impl From<ProposeError> for KvError {
                 leader_hint: leader,
             },
             ProposeError::Storage(err) => Self::Storage(err),
+            ProposeError::Membership => unreachable!("the store only proposes client requests"),
         }
     }
 }
