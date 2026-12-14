@@ -271,7 +271,7 @@ const TAG_REPLY: u8 = 12;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientReply {
     /// The request committed. Carries the value a get read, or the value a
-    /// put replaced or a delete removed. §None§ means the key was missing.
+    /// put replaced or a delete removed. `None` means the key was missing.
     Done(Option<Vec<u8>>),
     /// This node does not lead. Carries the leader it knows, if any.
     NotLeader { leader: Option<NodeId> },
@@ -285,11 +285,11 @@ pub enum ClientReply {
 pub enum Frame {
     /// A Raft message from one node to another.
     Raft(Message<RaftMessage>),
-    /// A client request. The node answers with a [§Frame::Reply§] on the
+    /// A client request. The node answers with a [`Frame::Reply`] on the
     /// same connection.
     Request(KvRequest),
     /// A read of one key from the node's own applied state, with no check
-    /// that the node still leads. Answered with a [§Frame::Reply§].
+    /// that the node still leads. Answered with a [`Frame::Reply`].
     LocalRead(Vec<u8>),
     /// A node's answer to a request or local read.
     Reply(ClientReply),
