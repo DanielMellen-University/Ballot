@@ -8,11 +8,12 @@
 //! opened. Client connections are the exception, since a client waits for
 //! its answer on the connection it asked on.
 
+use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -25,6 +26,15 @@ use crate::types::NodeId;
 
 /// Frames waiting in the inbox before new ones are dropped.
 const INBOX_CAPACITY: usize = 4096;
+
+/// Encoded frames waiting to go to one peer before new ones are dropped.
+const PEER_QUEUE: usize = 1024;
+
+/// Longest to wait for a peer to accept a connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How long to wait after a failed connection before trying again.
+const RECONNECT_DELAY: Duration = Duration::from_millis(100);
 
 /// How often idle threads look at the stop flag.
 const POLL: Duration = Duration::from_millis(50);
@@ -61,7 +71,18 @@ pub struct Transport {
     local: SocketAddr,
     stop: Arc<AtomicBool>,
     inbox: Receiver<Inbound>,
+    peers: BTreeMap<NodeId, SyncSender<Vec<u8>>>,
     threads: Vec<JoinHandle<()>>,
+}
+
+/// What happened to a message handed to [§Transport::send§].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendStatus {
+    /// Queued for the peer. It can still be lost if the connection fails.
+    Queued,
+    /// Not queued: the peer is unknown or its queue is full. Raft treats
+    /// this like any other lost message.
+    Dropped,
 }
 
 impl Transport {
@@ -84,6 +105,7 @@ impl Transport {
             local,
             stop,
             inbox,
+            peers: BTreeMap::new(),
             threads: vec![accept],
         })
     }
@@ -95,6 +117,31 @@ impl Transport {
     /// The address the transport listens on.
     pub fn local_addr(&self) -> SocketAddr {
         self.local
+    }
+
+    /// Starts sending to peer `peer` at `addr`. A thread connects to it,
+    /// reconnects when the connection breaks and sends what is queued.
+    /// Adding the same peer again replaces its address.
+    pub fn add_peer(&mut self, peer: NodeId, addr: SocketAddr) -> io::Result<()> {
+        let (tx, queue) = mpsc::sync_channel(PEER_QUEUE);
+        let stop = Arc::clone(&self.stop);
+        let sender = thread::Builder::new()
+            .name(format!("ballot-send-{}-{peer}", self.id))
+            .spawn(move || send_loop(addr, queue, stop))?;
+        self.peers.insert(peer, tx);
+        self.threads.push(sender);
+        Ok(())
+    }
+
+    /// Queues a message for its recipient. Never blocks.
+    pub fn send(&self, message: Message<RaftMessage>) -> SendStatus {
+        let Some(queue) = self.peers.get(&message.to) else {
+            return SendStatus::Dropped;
+        };
+        match queue.try_send(wire::encode(&Frame::Raft(message))) {
+            Ok(()) => SendStatus::Queued,
+            Err(_) => SendStatus::Dropped,
+        }
     }
 
     /// Waits up to `wait` for the next thing that arrived.
@@ -115,6 +162,37 @@ impl Transport {
             let _ = thread.join();
         }
     }
+}
+
+/// Sends queued frames to one peer, connecting again when the connection
+/// breaks, until the transport stops.
+fn send_loop(addr: SocketAddr, queue: Receiver<Vec<u8>>, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::SeqCst) {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                if pump(stream, &queue, &stop).is_err() {
+                    continue;
+                }
+                return;
+            }
+            Err(_) => thread::sleep(RECONNECT_DELAY),
+        }
+    }
+}
+
+/// Writes queued frames to one connection. Returns an error when the
+/// connection breaks, and Ok when there is nothing left to send for good.
+fn pump(mut stream: TcpStream, queue: &Receiver<Vec<u8>>, stop: &AtomicBool) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    while !stop.load(Ordering::SeqCst) {
+        match queue.recv_timeout(POLL) {
+            Ok(frame) => write_frame(&mut stream, &frame)?,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+    }
+    Ok(())
 }
 
 fn accept_loop(
@@ -258,6 +336,85 @@ mod tests {
         match transport.recv_timeout(Duration::from_secs(5)) {
             Some(Inbound::Raft(message)) => message,
             other => panic!("expected a raft message, got {other:?}"),
+        }
+    }
+
+    fn pair() -> (Transport, Transport) {
+        let mut a = Transport::bind(NodeId::new(1), any_port()).unwrap();
+        let mut b = Transport::bind(NodeId::new(2), any_port()).unwrap();
+        a.add_peer(NodeId::new(2), b.local_addr()).unwrap();
+        b.add_peer(NodeId::new(1), a.local_addr()).unwrap();
+        (a, b)
+    }
+
+    #[test]
+    fn two_transports_exchange_messages() {
+        let (mut a, mut b) = pair();
+        assert_eq!(a.send(vote_from(1, 2)), SendStatus::Queued);
+        assert_eq!(expect_raft(&b), vote_from(1, 2));
+        assert_eq!(b.send(vote_from(2, 1)), SendStatus::Queued);
+        assert_eq!(expect_raft(&a), vote_from(2, 1));
+        a.shutdown();
+        b.shutdown();
+    }
+
+    #[test]
+    fn messages_to_one_peer_keep_their_order() {
+        let (mut a, mut b) = pair();
+        for term in 1..=50u64 {
+            let mut message = vote_from(1, 2);
+            if let RaftMessage::RequestVote(vote) = &mut message.payload {
+                vote.term = Term::new(term);
+            }
+            assert_eq!(a.send(message), SendStatus::Queued);
+        }
+        for term in 1..=50u64 {
+            match expect_raft(&b).payload {
+                RaftMessage::RequestVote(vote) => assert_eq!(vote.term, Term::new(term)),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        a.shutdown();
+        b.shutdown();
+    }
+
+    #[test]
+    fn a_message_to_an_unknown_peer_is_dropped() {
+        let mut a = Transport::bind(NodeId::new(1), any_port()).unwrap();
+        assert_eq!(a.send(vote_from(1, 7)), SendStatus::Dropped);
+        a.shutdown();
+    }
+
+    #[test]
+    fn a_sender_waits_for_a_peer_that_starts_late() {
+        let first = TcpListener::bind(any_port()).unwrap();
+        let addr = first.local_addr().unwrap();
+        drop(first);
+        let mut a = Transport::bind(NodeId::new(1), any_port()).unwrap();
+        a.add_peer(NodeId::new(2), addr).unwrap();
+        let mut b = bind_again(NodeId::new(2), addr);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let got = loop {
+            a.send(vote_from(1, 2));
+            if let Some(Inbound::Raft(message)) = b.recv_timeout(Duration::from_millis(100)) {
+                break message;
+            }
+            assert!(std::time::Instant::now() < deadline, "never connected");
+        };
+        assert_eq!(got, vote_from(1, 2));
+        a.shutdown();
+        b.shutdown();
+    }
+
+    /// Binds §addr§, which may take a moment to free up after a close.
+    fn bind_again(id: NodeId, addr: SocketAddr) -> Transport {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match Transport::bind(id, addr) {
+                Ok(transport) => return transport,
+                Err(e) => assert!(std::time::Instant::now() < deadline, "bind failed: {e}"),
+            }
+            thread::sleep(Duration::from_millis(50));
         }
     }
 
