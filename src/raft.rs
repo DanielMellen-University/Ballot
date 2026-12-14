@@ -1572,6 +1572,7 @@ mod tests {
                 last_term: Term::new(term),
             },
             data: format!("state at {index}").into_bytes(),
+            members: Vec::new(),
         }
     }
 

@@ -47,6 +47,10 @@ pub struct Snapshot {
     pub meta: SnapshotMeta,
     /// The state machine contents, encoded by whoever made the snapshot.
     pub data: Vec<u8>,
+    /// The cluster members as of `meta.last_index`, so a node that loads
+    /// the snapshot knows its configuration without the log entries the
+    /// snapshot replaced. Empty when the snapshot does not record them.
+    pub members: Vec<NodeId>,
 }
 
 /// Everything a Raft node needs to keep.

@@ -255,6 +255,7 @@ fn compact_all(cluster: &mut RaftCluster, data: &[u8]) {
                 last_term: node.term_at(last_index).unwrap(),
             },
             data: data.to_vec(),
+            members: Vec::new(),
         };
         node.compact(snapshot).unwrap();
     }

@@ -34,6 +34,7 @@ fn snap(last_index: u64, last_term: u64, data: &[u8]) -> Snapshot {
             last_term: Term::new(last_term),
         },
         data: data.to_vec(),
+        members: Vec::new(),
     }
 }
 
@@ -222,6 +223,14 @@ fn snapshot_with_a_different_term_clears_the_log<S: Storage>(mut store: S) {
     );
 }
 
+fn snapshot_keeps_its_member_list<S: Storage>(mut store: S) {
+    store.append(&run(1, 3, 1)).unwrap();
+    let mut snapshot = snap(2, 1, b"state");
+    snapshot.members = vec![NodeId::new(1), NodeId::new(3)];
+    store.save_snapshot(snapshot.clone()).unwrap();
+    assert_eq!(store.snapshot().unwrap(), Some(snapshot));
+}
+
 fn older_snapshot_is_rejected<S: Storage>(mut store: S) {
     store.append(&run(1, 5, 1)).unwrap();
     store.save_snapshot(snap(4, 1, b"new")).unwrap();
@@ -331,6 +340,7 @@ storage_suite!(
         entries_inside_a_snapshot_are_compacted,
         snapshot_past_the_log_clears_it,
         snapshot_with_a_different_term_clears_the_log,
+        snapshot_keeps_its_member_list,
         older_snapshot_is_rejected,
         kv_put_get_and_delete,
         kv_pairs_come_back_sorted,
@@ -359,6 +369,7 @@ storage_suite!(
         entries_inside_a_snapshot_are_compacted,
         snapshot_past_the_log_clears_it,
         snapshot_with_a_different_term_clears_the_log,
+        snapshot_keeps_its_member_list,
         older_snapshot_is_rejected,
         kv_put_get_and_delete,
         kv_pairs_come_back_sorted,
