@@ -11,7 +11,9 @@
 use std::fmt;
 
 use crate::election::{RequestVote, RequestVoteReply};
-use crate::storage::codec::{Reader, Writer};
+use crate::log::Entry;
+use crate::raft::{AppendEntries, AppendEntriesReply};
+use crate::storage::codec::{Reader, Writer, decode_entry, encode_entry};
 use crate::types::{LogIndex, NodeId, Term};
 
 /// Why bytes could not be turned back into a message.
@@ -128,9 +130,71 @@ pub(crate) fn read_request_vote_reply(c: &mut Cursor) -> Result<RequestVoteReply
     })
 }
 
+fn put_entries(w: &mut Writer, entries: &[Entry]) {
+    w.u64(entries.len() as u64);
+    for entry in entries {
+        w.bytes(&encode_entry(entry));
+    }
+}
+
+fn read_entries(c: &mut Cursor) -> Result<Vec<Entry>> {
+    let count = c.u64()?;
+    let mut entries = Vec::new();
+    for _ in 0..count {
+        let bytes = c.bytes()?;
+        entries.push(decode_entry(&bytes).ok_or(WireError::BadEntry)?);
+    }
+    Ok(entries)
+}
+
+/// Writes an AppendEntries, entries included.
+pub(crate) fn put_append_entries(w: &mut Writer, append: &AppendEntries) {
+    w.u64(append.term.get())
+        .u64(append.leader_id.get())
+        .u64(append.prev_log_index.get())
+        .u64(append.prev_log_term.get())
+        .u64(append.leader_commit.get())
+        .u64(append.round);
+    put_entries(w, &append.entries);
+}
+
+/// Reads an AppendEntries.
+pub(crate) fn read_append_entries(c: &mut Cursor) -> Result<AppendEntries> {
+    Ok(AppendEntries {
+        term: c.term()?,
+        leader_id: c.node()?,
+        prev_log_index: c.index()?,
+        prev_log_term: c.term()?,
+        leader_commit: c.index()?,
+        round: c.u64()?,
+        entries: read_entries(c)?,
+    })
+}
+
+/// Writes an AppendEntries reply.
+pub(crate) fn put_append_entries_reply(w: &mut Writer, reply: &AppendEntriesReply) {
+    w.u64(reply.term.get());
+    put_flag(w, reply.success);
+    w.u64(reply.match_index.get())
+        .u64(reply.conflict_index.get())
+        .u64(reply.round);
+}
+
+/// Reads an AppendEntries reply.
+pub(crate) fn read_append_entries_reply(c: &mut Cursor) -> Result<AppendEntriesReply> {
+    Ok(AppendEntriesReply {
+        term: c.term()?,
+        success: c.flag()?,
+        match_index: c.index()?,
+        conflict_index: c.index()?,
+        round: c.u64()?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::log::{ClientId, ClientOp, Command, RequestId};
 
     fn vote() -> RequestVote {
         RequestVote {
@@ -184,5 +248,130 @@ mod tests {
         let mut c = Cursor::new(&[1, 2]);
         c.u8().unwrap();
         assert_eq!(c.finish(), Err(WireError::TrailingBytes));
+    }
+
+    fn client_put(client: u64, seq: u64, key: &str, value: &str) -> Command {
+        Command::Client {
+            id: RequestId {
+                client: ClientId::new(client),
+                seq,
+            },
+            op: ClientOp::Put {
+                key: key.into(),
+                value: value.into(),
+            },
+        }
+    }
+
+    fn append(entries: Vec<Entry>) -> AppendEntries {
+        AppendEntries {
+            term: Term::new(4),
+            leader_id: NodeId::new(2),
+            prev_log_index: LogIndex::new(10),
+            prev_log_term: Term::new(3),
+            entries,
+            leader_commit: LogIndex::new(9),
+            round: 41,
+        }
+    }
+
+    fn round_trip_append(message: AppendEntries) {
+        let mut w = Writer::default();
+        put_append_entries(&mut w, &message);
+        let mut c = Cursor::new(&w.0);
+        assert_eq!(read_append_entries(&mut c), Ok(message));
+        assert_eq!(c.finish(), Ok(()));
+    }
+
+    #[test]
+    fn a_heartbeat_round_trips() {
+        round_trip_append(append(Vec::new()));
+    }
+
+    #[test]
+    fn entries_of_every_command_round_trip() {
+        let entries = vec![
+            Entry::new(LogIndex::new(11), Term::new(3), Command::Noop),
+            Entry::new(
+                LogIndex::new(12),
+                Term::new(4),
+                Command::Put {
+                    key: b"k".to_vec(),
+                    value: vec![0, 255, 10],
+                },
+            ),
+            Entry::new(
+                LogIndex::new(13),
+                Term::new(4),
+                Command::Delete { key: b"k".to_vec() },
+            ),
+            Entry::new(LogIndex::new(14), Term::new(4), client_put(5, 6, "a", "b")),
+        ];
+        round_trip_append(append(entries));
+    }
+
+    #[test]
+    fn membership_entries_round_trip() {
+        let members = |ids: &[u64]| Command::Membership {
+            members: ids.iter().map(|&n| NodeId::new(n)).collect(),
+        };
+        let entries = vec![
+            Entry::new(LogIndex::new(11), Term::new(4), members(&[1, 2, 3, 4])),
+            Entry::new(LogIndex::new(12), Term::new(4), members(&[2, 3, 4])),
+            Entry::new(LogIndex::new(13), Term::new(4), members(&[])),
+        ];
+        round_trip_append(append(entries));
+    }
+
+    #[test]
+    fn a_large_batch_round_trips() {
+        let entries = (11..11 + 64)
+            .map(|i| {
+                Entry::new(
+                    LogIndex::new(i),
+                    Term::new(4),
+                    client_put(1, i, "key", "value"),
+                )
+            })
+            .collect();
+        round_trip_append(append(entries));
+    }
+
+    #[test]
+    fn an_append_cut_anywhere_is_an_error_and_a_bad_entry_is_named() {
+        let message = append(vec![Entry::new(
+            LogIndex::new(11),
+            Term::new(4),
+            client_put(1, 1, "a", "b"),
+        )]);
+        let mut w = Writer::default();
+        put_append_entries(&mut w, &message);
+        for cut in 0..w.0.len() {
+            let mut c = Cursor::new(&w.0[..cut]);
+            assert_eq!(read_append_entries(&mut c), Err(WireError::Truncated));
+        }
+        // The entry's command tag is its 17th byte, after the entry length.
+        let tag_at = 6 * 8 + 8 + 8 + 16;
+        w.0[tag_at] = 99;
+        let mut c = Cursor::new(&w.0);
+        assert_eq!(read_append_entries(&mut c), Err(WireError::BadEntry));
+    }
+
+    #[test]
+    fn append_replies_round_trip() {
+        for success in [true, false] {
+            let reply = AppendEntriesReply {
+                term: Term::new(8),
+                success,
+                match_index: LogIndex::new(20),
+                conflict_index: LogIndex::new(3),
+                round: 77,
+            };
+            let mut w = Writer::default();
+            put_append_entries_reply(&mut w, &reply);
+            let mut c = Cursor::new(&w.0);
+            assert_eq!(read_append_entries_reply(&mut c), Ok(reply));
+            assert_eq!(c.finish(), Ok(()));
+        }
     }
 }
