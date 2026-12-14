@@ -250,6 +250,18 @@ type Outbox = Vec<Message<RaftMessage>>;
 /// One Raft node: elections, replication and the commit index.
 pub struct Raft<S: Storage> {
     node: Node<S>,
+    /// Voting members as of the last Membership entry in the log, or the
+    /// snapshot's or starting list when the log has none. Takes effect
+    /// when the entry is appended, committed or not.
+    members: BTreeSet<NodeId>,
+    /// Index of the entry `members` came from, or zero when it did not
+    /// come from a log entry.
+    config_index: LogIndex,
+    /// Members at `snapshot_index`, which the log tail builds on.
+    base_members: BTreeSet<NodeId>,
+    /// The members this node was created with, for restarting it.
+    initial: BTreeSet<NodeId>,
+    /// `members` without this node.
     peers: Vec<NodeId>,
     rng: u64,
     elapsed: u64,
@@ -277,15 +289,45 @@ impl<S: Storage> Raft<S> {
     /// storage. Everything the snapshot covers counts as committed and
     /// applied. The commit index past it is relearned from the leader.
     pub fn new(node: Node<S>, peers: Vec<NodeId>, seed: u64) -> Result<Self, StorageError> {
+        let mut members: BTreeSet<NodeId> = peers.into_iter().collect();
+        members.insert(node.id());
+        Self::with_members(node, members, seed)
+    }
+
+    /// A node that is about to join a running cluster. It starts with no
+    /// members, not even itself, so it never campaigns. It learns the real
+    /// list from the leader's log entries or snapshot.
+    pub fn joining(node: Node<S>, seed: u64) -> Result<Self, StorageError> {
+        Self::with_members(node, BTreeSet::new(), seed)
+    }
+
+    /// Open a node whose storage may already hold a snapshot and log. The
+    /// members come from the snapshot or `initial`, then from the latest
+    /// Membership entry in the log.
+    fn with_members(
+        node: Node<S>,
+        initial: BTreeSet<NodeId>,
+        seed: u64,
+    ) -> Result<Self, StorageError> {
         let snapshot_index = node
             .storage()
             .first_index()?
             .prev()
             .expect("the first index is at least 1");
+        let base_members = match node.storage().snapshot()? {
+            Some(snapshot) if !snapshot.members.is_empty() => {
+                snapshot.members.into_iter().collect()
+            }
+            _ => initial.clone(),
+        };
         let rng = seed ^ node.id().get().wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut raft = Self {
             node,
-            peers,
+            members: base_members.clone(),
+            config_index: LogIndex::ZERO,
+            base_members,
+            initial,
+            peers: Vec::new(),
             rng,
             elapsed: 0,
             timeout: TIMEOUT_MIN,
@@ -300,6 +342,7 @@ impl<S: Storage> Raft<S> {
             reads: BTreeMap::new(),
             read_check: ReadCheck::Quorum,
         };
+        raft.reload_config()?;
         raft.reroll_timeout();
         Ok(raft)
     }
@@ -308,8 +351,57 @@ impl<S: Storage> Raft<S> {
         self.node.id()
     }
 
+    /// The other voting members in this node's current configuration.
     pub fn peers(&self) -> &[NodeId] {
         &self.peers
+    }
+
+    /// Voting members in this node's current configuration. It follows the
+    /// latest Membership entry in the log, committed or not.
+    pub fn members(&self) -> &BTreeSet<NodeId> {
+        &self.members
+    }
+
+    /// Whether this node is a voting member of its current configuration.
+    pub fn is_member(&self) -> bool {
+        self.members.contains(&self.id())
+    }
+
+    /// The members this node was created with. A restart starts from these
+    /// and then replays the snapshot and log.
+    pub fn initial_members(&self) -> &BTreeSet<NodeId> {
+        &self.initial
+    }
+
+    /// Index of the log entry the current members came from, or zero when
+    /// they come from the snapshot or the starting list.
+    pub fn config_index(&self) -> LogIndex {
+        self.config_index
+    }
+
+    fn set_config(&mut self, members: BTreeSet<NodeId>, index: LogIndex) {
+        let me = self.id();
+        self.peers = members.iter().copied().filter(|&m| m != me).collect();
+        self.members = members;
+        self.config_index = index;
+    }
+
+    /// Take the configuration from the latest Membership entry in the log.
+    /// Needed after the log is cut or replaced, since an entry that took
+    /// effect when it was appended can disappear again.
+    fn reload_config(&mut self) -> Result<(), StorageError> {
+        let store = self.node.storage();
+        let entries = store.entries(store.first_index()?, store.last_index()?.next())?;
+        let latest = entries.iter().rev().find_map(|entry| match &entry.command {
+            Command::Membership { members } => Some((entry.index, members)),
+            _ => None,
+        });
+        let (index, members) = match latest {
+            Some((index, members)) => (index, members.iter().copied().collect()),
+            None => (LogIndex::ZERO, self.base_members.clone()),
+        };
+        self.set_config(members, index);
+        Ok(())
     }
 
     pub fn role(&self) -> Role {
@@ -444,7 +536,19 @@ impl<S: Storage> Raft<S> {
     }
 
     fn cluster_size(&self) -> usize {
-        self.peers.len() + 1
+        self.members.len()
+    }
+
+    /// Members that satisfy `counts`, this node included when it is a
+    /// member. Only members vote, so a learner's progress never counts.
+    fn count_members(&self, counts: impl Fn(&Progress) -> bool) -> usize {
+        let me = usize::from(self.is_member());
+        let peers = self
+            .peers
+            .iter()
+            .filter(|peer| self.progress.get(peer).is_some_and(&counts))
+            .count();
+        me + peers
     }
 
     fn message(&self, to: NodeId, payload: RaftMessage) -> Message<RaftMessage> {
@@ -464,6 +568,9 @@ impl<S: Storage> Raft<S> {
                 self.heartbeat_elapsed = 0;
                 return self.broadcast_append();
             }
+            return Ok(Vec::new());
+        }
+        if !self.is_member() {
             return Ok(Vec::new());
         }
         self.elapsed += 1;
@@ -607,8 +714,7 @@ impl<S: Storage> Raft<S> {
         if self.read_check == ReadCheck::SkipQuorum {
             return true;
         }
-        let acks = 1 + self.progress.values().filter(|p| p.acked >= round).count();
-        acks >= majority(self.cluster_size())
+        self.count_members(|p| p.acked >= round) >= majority(self.cluster_size())
     }
 
     /// The commit index, once it holds an entry from the current term.
@@ -747,6 +853,9 @@ impl<S: Storage> Raft<S> {
             return Ok(Vec::new());
         }
         if self.role() != Role::Candidate || reply.term != self.term() || !reply.granted {
+            return Ok(Vec::new());
+        }
+        if !self.members.contains(&from) {
             return Ok(Vec::new());
         }
         self.votes.insert(from);
@@ -976,11 +1085,7 @@ impl<S: Storage> Raft<S> {
             if entry_term < term {
                 break;
             }
-            let replicas = 1 + self
-                .progress
-                .values()
-                .filter(|p| p.matched >= index)
-                .count();
+            let replicas = self.count_members(|p| p.matched >= index);
             if entry_term == term && replicas >= needed {
                 self.commit_index = index;
                 break;
@@ -1942,5 +2047,95 @@ mod tests {
         assert_eq!(append(&mut raft, 1, (5, 1), vec![], 0).round, 1);
         let snapshot = snapshot_at(3, 1);
         assert_eq!(install(&mut raft, 1, snapshot).round, 1);
+    }
+
+    fn config_entry(index: u64, term: u64, members: &[u64]) -> Entry {
+        let members = members.iter().map(|&n| id(n)).collect();
+        Entry::new(
+            LogIndex::new(index),
+            Term::new(term),
+            Command::Membership { members },
+        )
+    }
+
+    fn ids(members: &BTreeSet<NodeId>) -> Vec<u64> {
+        members.iter().map(|m| m.get()).collect()
+    }
+
+    #[test]
+    fn a_new_node_starts_with_itself_and_its_peers() {
+        let raft = node(0, &[], 2);
+        assert_eq!(ids(raft.members()), [1, 2, 3]);
+        assert_eq!(raft.peers(), [id(2), id(3)]);
+        assert!(raft.is_member());
+        assert_eq!(raft.config_index(), LogIndex::ZERO);
+    }
+
+    #[test]
+    fn the_latest_membership_entry_in_the_log_sets_the_members() {
+        let mut store = MemStorage::default();
+        store
+            .append(&[
+                entry(1, 1),
+                config_entry(2, 1, &[1, 2, 3, 4]),
+                entry(3, 1),
+                config_entry(4, 1, &[1, 2, 4]),
+            ])
+            .unwrap();
+        let raft = Raft::new(Node::open(id(1), store).unwrap(), vec![id(2), id(3)], 1).unwrap();
+        assert_eq!(ids(raft.members()), [1, 2, 4]);
+        assert_eq!(raft.peers(), [id(2), id(4)]);
+        assert_eq!(raft.config_index(), LogIndex::new(4));
+        assert_eq!(ids(raft.initial_members()), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_snapshot_carries_the_members_past_the_entries_it_replaced() {
+        let mut store = MemStorage::default();
+        store.append(&[entry(1, 1), entry(2, 1)]).unwrap();
+        let mut snapshot = snapshot_at(2, 1);
+        snapshot.members = vec![id(1), id(5)];
+        store.save_snapshot(snapshot).unwrap();
+        let raft = Raft::new(Node::open(id(1), store).unwrap(), vec![id(2), id(3)], 1).unwrap();
+        assert_eq!(ids(raft.members()), [1, 5]);
+        assert_eq!(raft.config_index(), LogIndex::ZERO);
+    }
+
+    #[test]
+    fn a_joining_node_has_no_members_and_never_campaigns() {
+        let mut raft = Raft::joining(Node::open(id(4), MemStorage::default()).unwrap(), 3).unwrap();
+        assert!(raft.members().is_empty());
+        assert!(!raft.is_member());
+        for _ in 0..(TIMEOUT_MAX * 3) {
+            assert!(raft.tick().unwrap().is_empty());
+        }
+        assert_eq!(raft.term(), Term::ZERO);
+        assert_eq!(raft.role(), Role::Follower);
+    }
+
+    #[test]
+    fn the_leader_counts_votes_and_acks_from_members_only() {
+        let mut store = MemStorage::default();
+        store.append(&[config_entry(1, 1, &[1, 2, 3])]).unwrap();
+        let mut raft = Raft::new(Node::open(id(1), store).unwrap(), vec![id(2), id(3)], 1).unwrap();
+        raft.set_timeout(1);
+        raft.tick().unwrap();
+        assert_eq!(raft.role(), Role::Candidate);
+        let grant = |raft: &mut Raft<MemStorage>, from: u64| {
+            let reply = RequestVoteReply {
+                term: raft.term(),
+                granted: true,
+            };
+            raft.handle(Message {
+                from: id(from),
+                to: id(1),
+                payload: RaftMessage::RequestVoteReply(reply),
+            })
+            .unwrap();
+        };
+        grant(&mut raft, 9);
+        assert_eq!(raft.role(), Role::Candidate, "n9 is not a member");
+        grant(&mut raft, 3);
+        assert_eq!(raft.role(), Role::Leader);
     }
 }
