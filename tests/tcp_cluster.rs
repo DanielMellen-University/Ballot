@@ -147,7 +147,7 @@ impl Drop for Proc {
 }
 
 struct Cluster {
-    _dir: Scratch,
+    dir: Scratch,
     procs: Vec<Option<Proc>>,
     addrs: Vec<(NodeId, SocketAddr)>,
 }
@@ -167,7 +167,7 @@ impl Cluster {
             proc.tell_peers(&list);
         }
         Cluster {
-            _dir: dir,
+            dir,
             procs: procs.into_iter().map(Some).collect(),
             addrs,
         }
@@ -220,6 +220,11 @@ impl Cluster {
             assert!(Instant::now() < deadline, "n{id} never held {key}={want:?}");
             thread::sleep(Duration::from_millis(25));
         }
+    }
+
+    fn kill(&mut self, id: u64) {
+        let slot = &mut self.procs[id as usize - 1];
+        slot.take().expect("node is running").kill();
     }
 }
 
@@ -279,4 +284,31 @@ fn the_command_line_client_writes_and_reads_through_the_cluster() {
     let missing = run(&["get", "nothing"]);
     assert_eq!(missing.status.code(), Some(3));
     assert_eq!(run(&["frob"]).status.code(), Some(2));
+}
+
+#[test]
+fn the_cluster_keeps_serving_after_the_leader_dies_and_the_node_rejoins() {
+    let mut cluster = Cluster::start("failover", 3);
+    let first = cluster.wait_for_leader(None);
+    let mut client = cluster.client();
+    assert_eq!(client.put(b"before", b"1").unwrap(), None);
+    for id in 1..=3 {
+        cluster.wait_for_value(id, "before", Some("1"));
+    }
+
+    cluster.kill(first);
+    let second = cluster.wait_for_leader(Some(first));
+    assert_ne!(first, second);
+    assert_eq!(client.put(b"after", b"2").unwrap(), None);
+    assert_eq!(client.get(b"before").unwrap(), Some(b"1".to_vec()));
+
+    // The old leader comes back on its old address from its own data.
+    let addr = cluster.addrs[first as usize - 1].1;
+    let list = peer_list(&cluster.addrs);
+    let rejoined = Proc::spawn(first, &addr.to_string(), &cluster.dir, Some(&list));
+    cluster.procs[first as usize - 1] = Some(rejoined);
+    cluster.wait_for_value(first, "before", Some("1"));
+    cluster.wait_for_value(first, "after", Some("2"));
+    cluster.wait_for_leader(None);
+    assert_eq!(client.get(b"after").unwrap(), Some(b"2".to_vec()));
 }
