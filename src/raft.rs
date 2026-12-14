@@ -21,8 +21,15 @@
 //! leader can have committed anything past that index. A new leader waits
 //! until its own no-op commits before it picks a read index.
 //!
+//! [`Raft::add_server`] and [`Raft::remove_server`] change the cluster one
+//! node at a time. The member list lives in Membership log entries and a
+//! node uses the latest one in its log as soon as it is appended, committed
+//! or not. Only one change runs at a time, a new node catches up as a
+//! non-voting learner before it is added, and a removed leader steps down
+//! once the change commits.
+//!
 //! [`RaftCluster`] wires nodes through the simulated network, with crash
-//! and restart, for tests.
+//! and restart and nodes that join later, for tests.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
