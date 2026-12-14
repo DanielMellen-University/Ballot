@@ -2,7 +2,7 @@
 
 **Status: in development.**
 
-Ballot is a key-value store written in Rust that runs several copies on different machines and keeps them in sync with the Raft consensus algorithm. A write only counts once a majority of nodes has it, so the store keeps working if one machine dies or the network drops messages. Tests run on a simulated network with a fixed random seed, and real TCP is there for demos across two machines.
+Ballot is a key-value store written in Rust that runs several copies on different machines and keeps them in sync with the Raft consensus algorithm. A write only counts once a majority of nodes has it, so the store keeps working if one machine dies or the network drops messages. Tests run on a simulated network with a fixed random seed, and nodes also run as separate processes over real TCP.
 
 - [DESIGN.md](DESIGN.md) explains the locked decisions and how Raft works here.
 - [ROADMAP.md](ROADMAP.md) lists the milestones.
@@ -213,6 +213,55 @@ exactly one node and that the healed cluster still commits writes. It also
 covers a leader removing itself, a removed node that never hears about it, a
 new node catching up from a snapshot, and members surviving a restart from
 disk.
+
+## Running over TCP
+
+The same Raft messages run over real sockets. `ballot-node` is one cluster
+member and `ballot-client` talks to the cluster. Three nodes on one machine:
+
+```sh
+cargo build --release
+PEERS=1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003
+for id in 1 2 3; do
+  target/release/ballot-node --id $id --listen 127.0.0.1:700$id \
+    --peers $PEERS --data-dir /tmp/ballot/n$id &
+done
+
+target/release/ballot-client --nodes $PEERS put color blue
+target/release/ballot-client --nodes $PEERS get color
+target/release/ballot-client --nodes $PEERS local-get 2 color
+target/release/ballot-client --nodes $PEERS del color
+```
+
+Each node keeps its state in `--data-dir` with `DiskStorage`, so stopping a
+node and starting it again with the same arguments picks up where it left
+off. A node prints its role and term as they change, for example `role leader
+term 1 leader n1`.
+
+- `put`, `get` and `del` go to the leader. The client follows a "not the
+  leader" answer to the node it names and tries the next node when one does
+  not answer. `get` is a ReadIndex read. `local-get N` reads node N's own
+  state, which can trail the leader. A missing key exits with 3.
+- Messages are length-prefixed binary frames on a plain TCP stream, in the
+  same byte layout the disk files use. Log entries, membership lists and
+  whole snapshots all travel in them.
+- Every node dials its peers itself and reconnects with a growing pause when
+  a connection breaks. Messages queued for an unreachable peer are dropped,
+  which Raft already tolerates, instead of piling up.
+- One thread drives each node: a tick clock (`--tick-ms`, default 20, so
+  elections take 200 to 400 ms) and the messages that arrive.
+  `--snapshot-every` sets how many applied entries trigger a snapshot.
+  `--buffered` skips fsync, for tests that only kill the process.
+
+The member list is fixed by `--peers` when the cluster first starts. Adding
+and removing members over the network is not wired up yet. There is no
+authentication or encryption, so bind to a trusted network.
+
+`tests/tcp_cluster.rs` starts three node processes on port zero, hands them
+each other's ports over standard input, waits for a leader, replicates a
+write and reads it on the other nodes. It also kills the leader, checks the
+others elect a new one and keep accepting writes, and restarts the old leader
+from its data directory.
 
 ## License
 
