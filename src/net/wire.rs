@@ -6,13 +6,14 @@
 //! function here writes or reads one message type; [`Frame`] adds the tag
 //! that says which one a frame holds.
 
-#![allow(dead_code)]
-
 use std::fmt;
 
 use crate::election::{RequestVote, RequestVoteReply};
 use crate::log::Entry;
-use crate::raft::{AppendEntries, AppendEntriesReply, InstallSnapshot, InstallSnapshotReply};
+use crate::raft::{
+    AppendEntries, AppendEntriesReply, InstallSnapshot, InstallSnapshotReply, RaftMessage,
+};
+use crate::sim_network::Message;
 use crate::storage::codec::{Reader, Writer, decode_entry, encode_entry};
 use crate::storage::{Snapshot, SnapshotMeta};
 use crate::types::{LogIndex, NodeId, Term};
@@ -252,6 +253,77 @@ pub(crate) fn read_install_snapshot_reply(c: &mut Cursor) -> Result<InstallSnaps
         match_index: c.index()?,
         round: c.u64()?,
     })
+}
+
+const TAG_REQUEST_VOTE: u8 = 1;
+const TAG_REQUEST_VOTE_REPLY: u8 = 2;
+const TAG_APPEND_ENTRIES: u8 = 3;
+const TAG_APPEND_ENTRIES_REPLY: u8 = 4;
+const TAG_INSTALL_SNAPSHOT: u8 = 5;
+const TAG_INSTALL_SNAPSHOT_REPLY: u8 = 6;
+
+/// What one frame on a connection holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Frame {
+    /// A Raft message from one node to another.
+    Raft(Message<RaftMessage>),
+}
+
+/// Turns a frame into the bytes that go inside a length-prefixed frame.
+pub fn encode(frame: &Frame) -> Vec<u8> {
+    let mut w = Writer::default();
+    match frame {
+        Frame::Raft(message) => {
+            let tag = match &message.payload {
+                RaftMessage::RequestVote(_) => TAG_REQUEST_VOTE,
+                RaftMessage::RequestVoteReply(_) => TAG_REQUEST_VOTE_REPLY,
+                RaftMessage::AppendEntries(_) => TAG_APPEND_ENTRIES,
+                RaftMessage::AppendEntriesReply(_) => TAG_APPEND_ENTRIES_REPLY,
+                RaftMessage::InstallSnapshot(_) => TAG_INSTALL_SNAPSHOT,
+                RaftMessage::InstallSnapshotReply(_) => TAG_INSTALL_SNAPSHOT_REPLY,
+            };
+            w.u8(tag).u64(message.from.get()).u64(message.to.get());
+            match &message.payload {
+                RaftMessage::RequestVote(m) => put_request_vote(&mut w, m),
+                RaftMessage::RequestVoteReply(m) => put_request_vote_reply(&mut w, m),
+                RaftMessage::AppendEntries(m) => put_append_entries(&mut w, m),
+                RaftMessage::AppendEntriesReply(m) => put_append_entries_reply(&mut w, m),
+                RaftMessage::InstallSnapshot(m) => put_install_snapshot(&mut w, m),
+                RaftMessage::InstallSnapshotReply(m) => put_install_snapshot_reply(&mut w, m),
+            }
+        }
+    }
+    w.0
+}
+
+/// Reads a frame back. The bytes must hold exactly one.
+pub fn decode(bytes: &[u8]) -> Result<Frame> {
+    let mut c = Cursor::new(bytes);
+    let tag = c.u8()?;
+    let frame = match tag {
+        TAG_REQUEST_VOTE..=TAG_INSTALL_SNAPSHOT_REPLY => {
+            let from = c.node()?;
+            let to = c.node()?;
+            let payload = match tag {
+                TAG_REQUEST_VOTE => RaftMessage::RequestVote(read_request_vote(&mut c)?),
+                TAG_REQUEST_VOTE_REPLY => {
+                    RaftMessage::RequestVoteReply(read_request_vote_reply(&mut c)?)
+                }
+                TAG_APPEND_ENTRIES => RaftMessage::AppendEntries(read_append_entries(&mut c)?),
+                TAG_APPEND_ENTRIES_REPLY => {
+                    RaftMessage::AppendEntriesReply(read_append_entries_reply(&mut c)?)
+                }
+                TAG_INSTALL_SNAPSHOT => {
+                    RaftMessage::InstallSnapshot(read_install_snapshot(&mut c)?)
+                }
+                _ => RaftMessage::InstallSnapshotReply(read_install_snapshot_reply(&mut c)?),
+            };
+            Frame::Raft(Message { from, to, payload })
+        }
+        other => return Err(WireError::UnknownTag(other)),
+    };
+    c.finish()?;
+    Ok(frame)
 }
 
 #[cfg(test)]
@@ -513,5 +585,89 @@ mod tests {
         let mut c = Cursor::new(&w.0);
         assert_eq!(read_install_snapshot_reply(&mut c), Ok(reply));
         assert_eq!(c.finish(), Ok(()));
+    }
+
+    fn message(payload: RaftMessage) -> Frame {
+        Frame::Raft(Message {
+            from: NodeId::new(1),
+            to: NodeId::new(3),
+            payload,
+        })
+    }
+
+    fn one_of_each() -> Vec<Frame> {
+        vec![
+            message(RaftMessage::RequestVote(vote())),
+            message(RaftMessage::RequestVoteReply(RequestVoteReply {
+                term: Term::new(2),
+                granted: true,
+            })),
+            message(RaftMessage::AppendEntries(append(vec![Entry::new(
+                LogIndex::new(11),
+                Term::new(4),
+                client_put(2, 9, "x", "y"),
+            )]))),
+            message(RaftMessage::AppendEntriesReply(AppendEntriesReply {
+                term: Term::new(4),
+                success: false,
+                match_index: LogIndex::ZERO,
+                conflict_index: LogIndex::new(5),
+                round: 3,
+            })),
+            message(RaftMessage::InstallSnapshot(install(
+                b"s".to_vec(),
+                &[1, 2, 3],
+            ))),
+            message(RaftMessage::InstallSnapshotReply(InstallSnapshotReply {
+                term: Term::new(6),
+                match_index: LogIndex::new(100),
+                round: 4,
+            })),
+        ]
+    }
+
+    #[test]
+    fn every_message_kind_round_trips_with_its_sender_and_recipient() {
+        for frame in one_of_each() {
+            assert_eq!(decode(&encode(&frame)), Ok(frame));
+        }
+    }
+
+    #[test]
+    fn a_frame_cut_anywhere_never_decodes() {
+        for frame in one_of_each() {
+            let bytes = encode(&frame);
+            for cut in 0..bytes.len() {
+                assert!(decode(&bytes[..cut]).is_err(), "cut at {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn extra_bytes_and_unknown_tags_are_refused() {
+        let mut bytes = encode(&one_of_each()[0]);
+        bytes.push(0);
+        assert_eq!(decode(&bytes), Err(WireError::TrailingBytes));
+        for tag in [0u8, 7, 200] {
+            let mut bytes = encode(&one_of_each()[0]);
+            bytes[0] = tag;
+            assert_eq!(decode(&bytes), Err(WireError::UnknownTag(tag)));
+        }
+    }
+
+    #[test]
+    fn garbage_never_panics() {
+        let mut seed = 12345u64;
+        for len in 0..200usize {
+            let bytes: Vec<u8> = (0..len)
+                .map(|_| {
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (seed >> 56) as u8
+                })
+                .collect();
+            let _ = decode(&bytes);
+        }
     }
 }
