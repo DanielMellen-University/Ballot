@@ -7,7 +7,7 @@
 //! tests, and [`DiskStorage`] keeps it in files so a node can restart from
 //! them. Bedrock will implement the same trait later.
 
-mod codec;
+pub(crate) mod codec;
 mod disk;
 mod error;
 mod memory;

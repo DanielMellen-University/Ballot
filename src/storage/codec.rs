@@ -9,7 +9,7 @@ use crate::log::{ClientId, ClientOp, Command, Entry, RequestId};
 use crate::types::{LogIndex, NodeId, Term};
 
 /// Bytes in a record header: length then checksum.
-pub(super) const HEADER: usize = 8;
+pub(crate) const HEADER: usize = 8;
 
 const fn crc_table() -> [u32; 256] {
     let mut table = [0u32; 256];
@@ -34,7 +34,7 @@ const fn crc_table() -> [u32; 256] {
 const CRC_TABLE: [u32; 256] = crc_table();
 
 /// CRC-32 (IEEE), the same checksum zip and Ethernet use.
-pub(super) fn crc32(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32(bytes: &[u8]) -> u32 {
     let mut c = !0u32;
     for &b in bytes {
         c = CRC_TABLE[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
@@ -43,7 +43,7 @@ pub(super) fn crc32(bytes: &[u8]) -> u32 {
 }
 
 /// Frames `payload` as one record.
-pub(super) fn record(payload: &[u8]) -> Vec<u8> {
+pub(crate) fn record(payload: &[u8]) -> Vec<u8> {
     let len = u32::try_from(payload.len()).expect("record over 4 GiB");
     let mut out = Vec::with_capacity(HEADER + payload.len());
     out.extend_from_slice(&len.to_le_bytes());
@@ -54,7 +54,7 @@ pub(super) fn record(payload: &[u8]) -> Vec<u8> {
 
 /// What the reader found at one spot in a file.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Read<'a> {
+pub(crate) enum Read<'a> {
     /// A whole record with a good checksum, and where the next one starts.
     Record { payload: &'a [u8], end: usize },
     /// Nothing left.
@@ -68,7 +68,7 @@ pub(super) enum Read<'a> {
 }
 
 /// Reads the record starting at `at`.
-pub(super) fn read_record(bytes: &[u8], at: usize) -> Read<'_> {
+pub(crate) fn read_record(bytes: &[u8], at: usize) -> Read<'_> {
     let rest = &bytes[at..];
     if rest.is_empty() {
         return Read::End;
@@ -93,20 +93,20 @@ pub(super) fn read_record(bytes: &[u8], at: usize) -> Read<'_> {
 
 /// Builds a payload field by field.
 #[derive(Default)]
-pub(super) struct Writer(pub(super) Vec<u8>);
+pub(crate) struct Writer(pub(crate) Vec<u8>);
 
 impl Writer {
-    pub(super) fn u8(&mut self, n: u8) -> &mut Self {
+    pub(crate) fn u8(&mut self, n: u8) -> &mut Self {
         self.0.push(n);
         self
     }
 
-    pub(super) fn u64(&mut self, n: u64) -> &mut Self {
+    pub(crate) fn u64(&mut self, n: u64) -> &mut Self {
         self.0.extend_from_slice(&n.to_le_bytes());
         self
     }
 
-    pub(super) fn bytes(&mut self, b: &[u8]) -> &mut Self {
+    pub(crate) fn bytes(&mut self, b: &[u8]) -> &mut Self {
         self.u64(b.len() as u64);
         self.0.extend_from_slice(b);
         self
@@ -115,10 +115,10 @@ impl Writer {
 
 /// Takes a payload apart field by field. Every call returns `None` once
 /// the payload runs out.
-pub(super) struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
-    pub(super) fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
         Reader(bytes)
     }
 
@@ -131,22 +131,22 @@ impl<'a> Reader<'a> {
         Some(head)
     }
 
-    pub(super) fn u8(&mut self) -> Option<u8> {
+    pub(crate) fn u8(&mut self) -> Option<u8> {
         self.take(1).map(|b| b[0])
     }
 
-    pub(super) fn u64(&mut self) -> Option<u64> {
+    pub(crate) fn u64(&mut self) -> Option<u64> {
         self.take(8)
             .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
     }
 
-    pub(super) fn bytes(&mut self) -> Option<Vec<u8>> {
+    pub(crate) fn bytes(&mut self) -> Option<Vec<u8>> {
         let len = usize::try_from(self.u64()?).ok()?;
         self.take(len).map(<[u8]>::to_vec)
     }
 
     /// True when every byte was read.
-    pub(super) fn done(&self) -> bool {
+    pub(crate) fn done(&self) -> bool {
         self.0.is_empty()
     }
 }
@@ -172,7 +172,7 @@ fn read_op(r: &mut Reader) -> Option<ClientOp> {
 }
 
 /// Encodes one log entry.
-pub(super) fn encode_entry(entry: &Entry) -> Vec<u8> {
+pub(crate) fn encode_entry(entry: &Entry) -> Vec<u8> {
     let mut w = Writer::default();
     w.u64(entry.index.get()).u64(entry.term.get());
     match &entry.command {
@@ -200,7 +200,7 @@ pub(super) fn encode_entry(entry: &Entry) -> Vec<u8> {
 }
 
 /// Decodes one log entry, or `None` if the bytes don't hold exactly one.
-pub(super) fn decode_entry(bytes: &[u8]) -> Option<Entry> {
+pub(crate) fn decode_entry(bytes: &[u8]) -> Option<Entry> {
     let mut r = Reader::new(bytes);
     let index = LogIndex::new(r.u64()?);
     let term = Term::new(r.u64()?);
