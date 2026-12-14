@@ -181,7 +181,8 @@ impl Transport {
     }
 
     /// Stops listening and waits for the transport's threads to finish.
-    /// Connections that are open close within a poll interval.
+    /// Connections that are open close within a poll interval. Dropping
+    /// the transport does the same, and calling this twice is fine.
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         for thread in self.threads.drain(..) {
@@ -244,6 +245,12 @@ fn pump(mut stream: TcpStream, queue: &Receiver<Vec<u8>>, stop: &AtomicBool) -> 
         }
     }
     Ok(())
+}
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 fn accept_loop(
@@ -702,6 +709,34 @@ mod tests {
             other => panic!("expected a request, got {other:?}"),
         }
         assert_eq!(asker.join().unwrap(), Frame::Reply(ClientReply::Retry));
+        transport.shutdown();
+    }
+
+    #[test]
+    fn dropping_a_transport_frees_its_port_and_closes_connections() {
+        let transport = Transport::bind(NodeId::new(1), any_port()).unwrap();
+        let addr = transport.local_addr();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(&wire_bytes(&Frame::LocalRead(Vec::new())))
+            .unwrap();
+        drop(transport);
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut rest = Vec::new();
+        let _ = client.read_to_end(&mut rest);
+        assert!(
+            TcpStream::connect(addr).is_err(),
+            "nothing listens any more"
+        );
+        bind_again(NodeId::new(1), addr).shutdown();
+    }
+
+    #[test]
+    fn shutting_down_twice_is_harmless() {
+        let mut transport = Transport::bind(NodeId::new(1), any_port()).unwrap();
+        transport.shutdown();
         transport.shutdown();
     }
 }
