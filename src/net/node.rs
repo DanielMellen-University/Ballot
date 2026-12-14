@@ -16,7 +16,7 @@ use super::wire::ClientReply;
 use crate::consensus::Role;
 use crate::kv::KvStore;
 use crate::log::{ClientOp, Command, RequestId};
-use crate::raft::{ProposeError, Raft, RaftMessage, ReadState};
+use crate::raft::{CompactError, ProposeError, Raft, RaftMessage, ReadState};
 use crate::sim_network::Message;
 use crate::storage::{Storage, StorageError};
 use crate::types::{LogIndex, NodeId, Term};
@@ -30,6 +30,10 @@ pub struct NodeConfig {
     /// Ticks a client request may wait for its answer before the node tells
     /// the client to retry.
     pub request_ticks: u64,
+    /// Fold the log into a snapshot once this many entries were applied
+    /// since the last one, or never with `None`. Snapshots keep the log
+    /// short and are how a node that fell far behind catches up.
+    pub snapshot_every: Option<u64>,
 }
 
 impl Default for NodeConfig {
@@ -37,6 +41,7 @@ impl Default for NodeConfig {
         Self {
             tick: Duration::from_millis(20),
             request_ticks: 150,
+            snapshot_every: Some(1000),
         }
     }
 }
@@ -50,6 +55,8 @@ pub enum Event {
         term: Term,
         leader: Option<NodeId>,
     },
+    /// The node folded its log up to this index into a snapshot.
+    Snapshot { index: LogIndex },
 }
 
 /// A client request the node has taken and not answered yet.
@@ -245,6 +252,7 @@ impl<S: Storage> NetNode<S> {
     /// Applies what committed and answers the requests that finished.
     fn settle(&mut self) -> Result<(), StorageError> {
         self.apply()?;
+        self.snapshot_due()?;
         for pending in std::mem::take(&mut self.pending) {
             let (reply, answer) = self.resolve(&pending);
             match answer {
@@ -255,6 +263,28 @@ impl<S: Storage> NetNode<S> {
             }
         }
         Ok(())
+    }
+
+    /// Takes a snapshot once enough entries were applied since the last.
+    fn snapshot_due(&mut self) -> Result<(), StorageError> {
+        let Some(every) = self.config.snapshot_every else {
+            return Ok(());
+        };
+        let applied = self.store.last_applied();
+        if applied.get() - self.raft.snapshot_index().get() < every {
+            return Ok(());
+        }
+        let term = self.raft.term_at(applied)?;
+        match self.raft.compact(self.store.snapshot(term)) {
+            Ok(()) => {
+                self.events.push(Event::Snapshot { index: applied });
+                Ok(())
+            }
+            Err(CompactError::Storage(err)) => Err(err),
+            // Only a snapshot that is not newer can be refused, and then
+            // there is nothing to fold.
+            Err(_) => Ok(()),
+        }
     }
 
     /// Brings the store up to the node's commit point.
@@ -377,6 +407,14 @@ mod tests {
 
     /// Nodes `1..=size` wired to each other over loopback.
     pub(super) fn cluster(size: u64) -> Vec<NetNode<MemStorage>> {
+        cluster_with(size, |_| NodeConfig::default())
+    }
+
+    /// Like [`cluster`], with a config per node. The tick is always 10 ms.
+    pub(super) fn cluster_with(
+        size: u64,
+        config: impl Fn(NodeId) -> NodeConfig,
+    ) -> Vec<NetNode<MemStorage>> {
         let ids: Vec<NodeId> = (1..=size).map(NodeId::new).collect();
         let mut transports: Vec<Transport> = ids
             .iter()
@@ -397,23 +435,21 @@ mod tests {
                 let node = Node::open(transport.id(), MemStorage::default()).unwrap();
                 let seed = transport.id().get();
                 let raft = Raft::from_members(node, members.clone(), seed).unwrap();
-                NetNode::new(
-                    raft,
-                    transport,
-                    NodeConfig {
-                        tick: Duration::from_millis(10),
-                        ..NodeConfig::default()
-                    },
-                )
-                .unwrap()
+                let config = NodeConfig {
+                    tick: Duration::from_millis(10),
+                    ..config(transport.id())
+                };
+                NetNode::new(raft, transport, config).unwrap()
             })
             .collect()
     }
 
+    type Finished = (NetNode<MemStorage>, Result<(), StorageError>);
+
     /// A node running on its own thread.
     pub(super) struct Running {
         stop: Arc<AtomicBool>,
-        thread: Option<JoinHandle<Result<(), StorageError>>>,
+        thread: Option<JoinHandle<Finished>>,
         pub(super) events: mpsc::Receiver<Event>,
     }
 
@@ -423,9 +459,10 @@ mod tests {
             let (tx, events) = mpsc::channel();
             let flag = Arc::clone(&stop);
             let thread = thread::spawn(move || {
-                node.run(&flag, |event| {
+                let result = node.run(&flag, |event| {
                     let _ = tx.send(event);
-                })
+                });
+                (node, result)
             });
             Self {
                 stop,
@@ -434,11 +471,12 @@ mod tests {
             }
         }
 
-        pub(super) fn stop(&mut self) {
+        /// Stops the node and gives it back, or `None` if it already stopped.
+        pub(super) fn stop(&mut self) -> Option<NetNode<MemStorage>> {
             self.stop.store(true, Ordering::SeqCst);
-            if let Some(thread) = self.thread.take() {
-                thread.join().unwrap().unwrap();
-            }
+            let (node, result) = self.thread.take()?.join().unwrap();
+            result.unwrap();
+            Some(node)
         }
     }
 
@@ -478,19 +516,38 @@ mod tests {
 
     struct Harness {
         addrs: Vec<SocketAddr>,
-        running: Vec<Running>,
+        waiting: Vec<Option<NetNode<MemStorage>>>,
+        running: Vec<Option<Running>>,
     }
 
     impl Harness {
         fn start(size: u64) -> Self {
-            let nodes = cluster(size);
+            Self::with_nodes(cluster(size), &(0..size as usize).collect::<Vec<_>>())
+        }
+
+        /// Wires up `nodes` and runs the ones at the positions in `now`.
+        /// The rest wait for [`Harness::launch`].
+        fn with_nodes(nodes: Vec<NetNode<MemStorage>>, now: &[usize]) -> Self {
             let addrs = nodes.iter().map(|n| n.transport().local_addr()).collect();
-            let running = nodes.into_iter().map(Running::start).collect();
-            Self { addrs, running }
+            let count = nodes.len();
+            let mut h = Self {
+                addrs,
+                waiting: nodes.into_iter().map(Some).collect(),
+                running: (0..count).map(|_| None).collect(),
+            };
+            for &node in now {
+                h.launch(node);
+            }
+            h
+        }
+
+        fn launch(&mut self, node: usize) {
+            let waiting = self.waiting[node].take().expect("not launched yet");
+            self.running[node] = Some(Running::start(waiting));
         }
 
         fn stop(&mut self) {
-            for node in &mut self.running {
+            for node in self.running.iter_mut().flatten() {
                 node.stop();
             }
         }
@@ -630,5 +687,47 @@ mod tests {
         assert_eq!(single.submit(&put(1, "solo", "yes")), None);
         single.wait_for(0, b"solo", Some(b"yes"));
         single.stop();
+    }
+
+    fn snapshot_every(entries: Option<u64>) -> NodeConfig {
+        NodeConfig {
+            snapshot_every: entries,
+            ..NodeConfig::default()
+        }
+    }
+
+    #[test]
+    fn a_node_snapshots_after_enough_entries() {
+        let nodes = cluster_with(1, |_| snapshot_every(Some(5)));
+        let mut h = Harness::with_nodes(nodes, &[0]);
+        for seq in 1..=12 {
+            h.submit(&put(seq, "k", &seq.to_string()));
+        }
+        let mut node = h.running[0].as_mut().unwrap().stop().unwrap();
+        let snapshots =
+            std::iter::from_fn(|| h.running[0].as_ref().unwrap().events.try_recv().ok())
+                .filter(|event| matches!(event, Event::Snapshot { .. }))
+                .count();
+        assert!(snapshots >= 1);
+        assert!(node.raft().snapshot_index() > LogIndex::ZERO);
+        assert_eq!(node.store().get(b"k"), Some(&b"12"[..]));
+        node.take_events();
+    }
+
+    #[test]
+    fn a_node_that_missed_the_log_catches_up_from_a_snapshot() {
+        let nodes = cluster_with(3, |id| snapshot_every((id.get() != 3).then_some(5)));
+        let mut h = Harness::with_nodes(nodes, &[0, 1]);
+        for seq in 1..=30 {
+            h.submit(&put(seq, &format!("key{seq}"), "v"));
+        }
+        h.launch(2);
+        h.wait_for(2, b"key30", Some(b"v"));
+        h.wait_for(2, b"key1", Some(b"v"));
+        let late = h.running[2].as_mut().unwrap().stop().unwrap();
+        h.stop();
+        // It never snapshots on its own, so this one came from the leader.
+        assert!(late.raft().snapshot_index() > LogIndex::ZERO);
+        assert_eq!(late.store().get(b"key30"), Some(&b"v"[..]));
     }
 }
