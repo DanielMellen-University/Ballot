@@ -1,0 +1,367 @@
+//! Command-line arguments for the node and client programs.
+//!
+//! Parsing lives here, away from the programs, so it can be tested.
+
+use std::collections::BTreeMap;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::log::ClientId;
+use crate::storage::Durability;
+use crate::types::NodeId;
+
+/// Where a node learns its peers' addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Peers {
+    /// Given up front, every node in the cluster including this one.
+    Listed(BTreeMap<NodeId, SocketAddr>),
+    /// One line on standard input after the node starts, as `peers
+    /// 1=host:port,2=host:port`. This lets a launcher start every node on
+    /// port zero, collect the ports they picked and then tell them to each
+    /// other.
+    Stdin,
+}
+
+/// What `ballot-node` was asked to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeArgs {
+    pub id: NodeId,
+    pub listen: SocketAddr,
+    pub data_dir: PathBuf,
+    pub peers: Peers,
+    pub tick: Duration,
+    /// Entries between snapshots, or `None` for never.
+    pub snapshot_every: Option<u64>,
+    pub durability: Durability,
+}
+
+/// The usage text for `ballot-node`.
+pub const NODE_USAGE: &str = "usage: ballot-node --id N --listen HOST:PORT --data-dir DIR \
+(--peers 1=HOST:PORT,2=HOST:PORT,... | --peers-stdin) \
+[--tick-ms 20] [--snapshot-every 1000] [--buffered]";
+
+/// Resolves `text` to one socket address.
+pub fn parse_addr(text: &str) -> Result<SocketAddr, String> {
+    text.to_socket_addrs()
+        .map_err(|err| format!("bad address {text:?}: {err}"))?
+        .next()
+        .ok_or_else(|| format!("bad address {text:?}: it resolves to nothing"))
+}
+
+/// Parses `1=host:port,2=host:port`.
+pub fn parse_peers(text: &str) -> Result<BTreeMap<NodeId, SocketAddr>, String> {
+    let mut peers = BTreeMap::new();
+    for pair in text.split(',').filter(|pair| !pair.is_empty()) {
+        let (id, addr) = pair
+            .split_once('=')
+            .ok_or_else(|| format!("expected ID=ADDRESS, got {pair:?}"))?;
+        let id = parse_id(id)?;
+        if peers.insert(id, parse_addr(addr)?).is_some() {
+            return Err(format!("{id} is listed twice"));
+        }
+    }
+    if peers.is_empty() {
+        return Err("the peer list is empty".into());
+    }
+    Ok(peers)
+}
+
+fn parse_id(text: &str) -> Result<NodeId, String> {
+    match text.parse::<u64>() {
+        Ok(0) | Err(_) => Err(format!("node ids are numbers from 1, got {text:?}")),
+        Ok(n) => Ok(NodeId::new(n)),
+    }
+}
+
+fn parse_number(flag: &str, text: &str) -> Result<u64, String> {
+    text.parse()
+        .map_err(|_| format!("{flag} needs a number, got {text:?}"))
+}
+
+impl NodeArgs {
+    /// Parses the arguments after the program name.
+    pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
+        let mut id = None;
+        let mut listen = None;
+        let mut data_dir = None;
+        let mut peers = None;
+        let mut tick = Duration::from_millis(20);
+        let mut snapshot_every = Some(1000);
+        let mut durability = Durability::Fsync;
+        let mut args = args.into_iter();
+        while let Some(flag) = args.next() {
+            let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
+            match flag.as_str() {
+                "--id" => id = Some(parse_id(&value("--id")?)?),
+                "--listen" => listen = Some(parse_addr(&value("--listen")?)?),
+                "--data-dir" => data_dir = Some(PathBuf::from(value("--data-dir")?)),
+                "--peers" => peers = Some(Peers::Listed(parse_peers(&value("--peers")?)?)),
+                "--peers-stdin" => peers = Some(Peers::Stdin),
+                "--tick-ms" => {
+                    let ms = parse_number("--tick-ms", &value("--tick-ms")?)?;
+                    if ms == 0 {
+                        return Err("--tick-ms must be at least 1".into());
+                    }
+                    tick = Duration::from_millis(ms);
+                }
+                "--snapshot-every" => {
+                    let n = parse_number("--snapshot-every", &value("--snapshot-every")?)?;
+                    snapshot_every = (n > 0).then_some(n);
+                }
+                "--buffered" => durability = Durability::Buffered,
+                other => return Err(format!("unknown argument {other:?}")),
+            }
+        }
+        let id = id.ok_or("--id is required")?;
+        let peers = peers.ok_or("--peers or --peers-stdin is required")?;
+        if let Peers::Listed(list) = &peers
+            && !list.contains_key(&id)
+        {
+            return Err(format!("--peers must include this node, {id}"));
+        }
+        Ok(Self {
+            id,
+            listen: listen.ok_or("--listen is required")?,
+            data_dir: data_dir.ok_or("--data-dir is required")?,
+            peers,
+            tick,
+            snapshot_every,
+            durability,
+        })
+    }
+}
+
+/// The usage text for `ballot-client`.
+pub const CLIENT_USAGE: &str = "usage: ballot-client --nodes 1=HOST:PORT,2=HOST:PORT,... \
+[--client-id N] [--timeout-secs 15] (put KEY VALUE | get KEY | del KEY | local-get NODE KEY)";
+
+/// One thing `ballot-client` can do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientCommand {
+    Put {
+        key: String,
+        value: String,
+    },
+    Get {
+        key: String,
+    },
+    Delete {
+        key: String,
+    },
+    /// Reads from one node's own state, which may lag the leader.
+    LocalGet {
+        node: NodeId,
+        key: String,
+    },
+}
+
+/// What `ballot-client` was asked to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientArgs {
+    pub nodes: Vec<(NodeId, SocketAddr)>,
+    /// The client id to use, or `None` to make up one from the clock.
+    pub client_id: Option<ClientId>,
+    pub deadline: Duration,
+    pub command: ClientCommand,
+}
+
+impl ClientArgs {
+    /// Parses the arguments after the program name.
+    pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
+        let mut nodes = None;
+        let mut client_id = None;
+        let mut deadline = Duration::from_secs(15);
+        let mut rest = Vec::new();
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
+            match arg.as_str() {
+                "--nodes" => {
+                    nodes = Some(
+                        parse_peers(&value("--nodes")?)?
+                            .into_iter()
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                "--client-id" => {
+                    let n = parse_number("--client-id", &value("--client-id")?)?;
+                    client_id = Some(ClientId::new(n));
+                }
+                "--timeout-secs" => {
+                    let n = parse_number("--timeout-secs", &value("--timeout-secs")?)?;
+                    deadline = Duration::from_secs(n);
+                }
+                flag if flag.starts_with("--") => return Err(format!("unknown argument {flag:?}")),
+                _ => rest.push(arg),
+            }
+        }
+        let command = match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["put", key, value] => ClientCommand::Put {
+                key: key.into(),
+                value: value.into(),
+            },
+            ["get", key] => ClientCommand::Get { key: key.into() },
+            ["del", key] => ClientCommand::Delete { key: key.into() },
+            ["local-get", node, key] => ClientCommand::LocalGet {
+                node: parse_id(node)?,
+                key: key.into(),
+            },
+            [] => return Err("a command is required".into()),
+            _ => return Err(format!("cannot read the command {:?}", rest.join(" "))),
+        };
+        Ok(Self {
+            nodes: nodes.ok_or("--nodes is required")?,
+            client_id,
+            deadline,
+            command,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(text: &str) -> Vec<String> {
+        text.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn a_full_command_line_parses() {
+        let parsed = NodeArgs::parse(args(
+            "--id 2 --listen 127.0.0.1:7002 --data-dir /tmp/n2 \
+             --peers 1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003 \
+             --tick-ms 50 --snapshot-every 0 --buffered",
+        ))
+        .unwrap();
+        assert_eq!(parsed.id, NodeId::new(2));
+        assert_eq!(parsed.listen.port(), 7002);
+        assert_eq!(parsed.data_dir, PathBuf::from("/tmp/n2"));
+        assert_eq!(parsed.tick, Duration::from_millis(50));
+        assert_eq!(parsed.snapshot_every, None);
+        assert_eq!(parsed.durability, Durability::Buffered);
+        let Peers::Listed(peers) = parsed.peers else {
+            panic!("expected a list");
+        };
+        assert_eq!(peers.len(), 3);
+        assert_eq!(peers[&NodeId::new(3)].port(), 7003);
+    }
+
+    #[test]
+    fn defaults_apply_and_stdin_peers_are_accepted() {
+        let parsed = NodeArgs::parse(args(
+            "--id 1 --listen 127.0.0.1:0 --data-dir d --peers-stdin",
+        ))
+        .unwrap();
+        assert_eq!(parsed.peers, Peers::Stdin);
+        assert_eq!(parsed.tick, Duration::from_millis(20));
+        assert_eq!(parsed.snapshot_every, Some(1000));
+        assert_eq!(parsed.durability, Durability::Fsync);
+    }
+
+    #[test]
+    fn bad_arguments_name_the_problem() {
+        let base = "--id 1 --listen 127.0.0.1:0 --data-dir d";
+        let with = |extra: &str| format!("{base} {extra}");
+        let cases = [
+            (
+                "--listen 127.0.0.1:0 --data-dir d --peers-stdin".to_string(),
+                "--id is required",
+            ),
+            (base.to_string(), "--peers or --peers-stdin is required"),
+            (with("--peers 2=127.0.0.1:1"), "must include this node"),
+            (with("--peers-stdin --tick-ms 0"), "at least 1"),
+            (with("--peers-stdin --tick-ms x"), "needs a number"),
+            (with("--peers-stdin --wat"), "unknown argument"),
+            (with("--peers-stdin --snapshot-every"), "needs a value"),
+            (
+                "--id 0 --listen 127.0.0.1:0 --data-dir d --peers-stdin".to_string(),
+                "node ids are numbers",
+            ),
+        ];
+        for (line, want) in cases {
+            let err = NodeArgs::parse(args(&line)).unwrap_err();
+            assert!(err.contains(want), "{line:?} gave {err:?}");
+        }
+    }
+
+    #[test]
+    fn peer_lists_reject_duplicates_and_junk() {
+        assert!(
+            parse_peers("1=127.0.0.1:1,1=127.0.0.1:2")
+                .unwrap_err()
+                .contains("twice")
+        );
+        assert!(parse_peers("1").unwrap_err().contains("ID=ADDRESS"));
+        assert!(parse_peers("a=127.0.0.1:1").is_err());
+        assert!(parse_peers("1=nowhere").is_err());
+        assert!(parse_peers("").is_err());
+    }
+
+    fn client(line: &str) -> Result<ClientArgs, String> {
+        ClientArgs::parse(args(line))
+    }
+
+    #[test]
+    fn every_client_command_parses() {
+        let nodes = "--nodes 1=127.0.0.1:7001,2=127.0.0.1:7002";
+        let parsed = client(&format!(
+            "{nodes} --client-id 9 --timeout-secs 3 put color blue"
+        ))
+        .unwrap();
+        assert_eq!(parsed.nodes.len(), 2);
+        assert_eq!(parsed.client_id, Some(ClientId::new(9)));
+        assert_eq!(parsed.deadline, Duration::from_secs(3));
+        assert_eq!(
+            parsed.command,
+            ClientCommand::Put {
+                key: "color".into(),
+                value: "blue".into()
+            }
+        );
+        assert_eq!(
+            client(&format!("get color --nodes {}", &nodes[8..]))
+                .unwrap()
+                .command,
+            ClientCommand::Get {
+                key: "color".into()
+            }
+        );
+        assert_eq!(
+            client(&format!("{nodes} del color")).unwrap().command,
+            ClientCommand::Delete {
+                key: "color".into()
+            }
+        );
+        assert_eq!(
+            client(&format!("{nodes} local-get 2 color"))
+                .unwrap()
+                .command,
+            ClientCommand::LocalGet {
+                node: NodeId::new(2),
+                key: "color".into()
+            }
+        );
+    }
+
+    #[test]
+    fn bad_client_lines_name_the_problem() {
+        let nodes = "--nodes 1=127.0.0.1:7001";
+        for (line, want) in [
+            ("get k".to_string(), "--nodes is required"),
+            (nodes.to_string(), "a command is required"),
+            (format!("{nodes} put k"), "cannot read the command"),
+            (format!("{nodes} frob k"), "cannot read the command"),
+            (format!("{nodes} --wat get k"), "unknown argument"),
+            (
+                format!("{nodes} --timeout-secs soon get k"),
+                "needs a number",
+            ),
+            (format!("{nodes} local-get zero k"), "node ids are numbers"),
+        ] {
+            let err = client(&line).unwrap_err();
+            assert!(err.contains(want), "{line:?} gave {err:?}");
+        }
+    }
+}
