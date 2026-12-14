@@ -1,13 +1,15 @@
 //! Membership changes on the simulated network: nodes join and leave while
 //! the cluster serves writes, and Raft's safety rules hold the whole time.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use ballot::{
     consensus::Role,
     log::{Command, Entry},
     raft::{ChangeError, RaftCluster},
-    storage::{MemStorage, Reopen, Snapshot, SnapshotMeta},
+    storage::{DiskStorage, Durability, MemStorage, Reopen, Snapshot, SnapshotMeta},
     types::{LogIndex, NodeId, Term},
 };
 
@@ -162,7 +164,7 @@ fn join(cluster: &mut RaftCluster, checker: &mut Checker, n: u64) {
     panic!("never able to add {}", id(n));
 }
 
-fn leave(cluster: &mut RaftCluster, checker: &mut Checker, n: u64) {
+fn leave<S: Reopen>(cluster: &mut RaftCluster<S>, checker: &mut Checker, n: u64) {
     for _ in 0..200 {
         match cluster.remove_server(id(n)) {
             Ok(()) => return,
@@ -368,6 +370,63 @@ fn only_one_change_runs_at_a_time() {
         Err(ChangeError::NotMember(id(9)))
     );
     checker.assert_one_node_at_a_time();
+}
+
+#[test]
+fn members_survive_a_restart_from_disk_with_and_without_a_snapshot() {
+    for compact in [false, true] {
+        let dir = common::TempDir::new("membership");
+        let mut cluster = RaftCluster::on_disk(dir.path(), 3, 7, Durability::Buffered).unwrap();
+        let mut checker = Checker {
+            start: 3,
+            leaders: BTreeMap::new(),
+            committed: BTreeMap::new(),
+        };
+        settle(&mut cluster, &mut checker, 500);
+        for n in 0..10 {
+            cluster.propose(put(n)).unwrap();
+        }
+        let store = DiskStorage::open_with(dir.path().join("n4"), Durability::Buffered).unwrap();
+        cluster.add_node(id(4), store).unwrap();
+        loop {
+            match cluster.add_server(id(4)) {
+                Ok(()) => break,
+                Err(ChangeError::Busy | ChangeError::NotLeader { .. }) => {
+                    tick(&mut cluster, &mut checker, 1)
+                }
+                Err(other) => panic!("{other}"),
+            }
+        }
+        settle(&mut cluster, &mut checker, 500);
+        let leader = cluster.leader().unwrap();
+        leave(
+            &mut cluster,
+            &mut checker,
+            if leader == id(1) { 2 } else { 1 },
+        );
+        settle(&mut cluster, &mut checker, 500);
+        let before = members(&cluster);
+        assert_eq!(before.len(), 3);
+        if compact {
+            compact_all(&mut cluster, 1);
+        }
+        for n in 1..=4 {
+            cluster.crash(id(n));
+        }
+        for n in 1..=4 {
+            cluster.restart(id(n));
+            if before.contains(&n) {
+                let node = cluster.node(id(n)).unwrap();
+                let got: Vec<u64> = node.members().iter().map(|m| m.get()).collect();
+                assert_eq!(got, before, "compact {compact} node {n}");
+            }
+        }
+        settle(&mut cluster, &mut checker, 800);
+        assert_eq!(members(&cluster), before, "compact {compact}");
+        cluster.propose(put(50)).unwrap();
+        settle(&mut cluster, &mut checker, 300);
+        checker.assert_one_node_at_a_time();
+    }
 }
 
 /// Grow and shrink a cluster under load and faults, then heal and check
