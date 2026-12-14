@@ -357,6 +357,7 @@ fn ask(
 mod tests {
     use super::*;
     use crate::election::RequestVote;
+    use crate::log::{ClientId, ClientOp, RequestId};
     use crate::types::{LogIndex, Term};
     use std::io::Write;
 
@@ -615,6 +616,92 @@ mod tests {
         bad.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut rest = Vec::new();
         assert_eq!(bad.read_to_end(&mut rest).unwrap(), 0);
+        transport.shutdown();
+    }
+
+    fn roundtrip(stream: &mut TcpStream, frame: &Frame) -> Frame {
+        stream.write_all(&wire_bytes(frame)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let payload = crate::net::frame::read_frame(stream).unwrap().unwrap();
+        wire::decode(&payload).unwrap()
+    }
+
+    fn put_request(seq: u64) -> KvRequest {
+        KvRequest {
+            id: RequestId {
+                client: ClientId::new(7),
+                seq,
+            },
+            op: ClientOp::Put {
+                key: b"k".to_vec(),
+                value: b"v".to_vec(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_client_request_gets_the_nodes_reply_on_its_connection() {
+        let mut transport = Transport::bind(NodeId::new(1), any_port()).unwrap();
+        let mut client = TcpStream::connect(transport.local_addr()).unwrap();
+        let answer = thread::spawn(move || {
+            let reply = roundtrip(&mut client, &Frame::Request(put_request(1)));
+            let second = roundtrip(&mut client, &Frame::Request(put_request(2)));
+            (reply, second)
+        });
+        for seq in 1..=2 {
+            match transport.recv_timeout(Duration::from_secs(5)) {
+                Some(Inbound::Request { request, reply }) => {
+                    assert_eq!(request, put_request(seq));
+                    reply
+                        .send(ClientReply::Done(Some(vec![seq as u8])))
+                        .unwrap();
+                }
+                other => panic!("expected a request, got {other:?}"),
+            }
+        }
+        let (first, second) = answer.join().unwrap();
+        assert_eq!(first, Frame::Reply(ClientReply::Done(Some(vec![1]))));
+        assert_eq!(second, Frame::Reply(ClientReply::Done(Some(vec![2]))));
+        transport.shutdown();
+    }
+
+    #[test]
+    fn a_local_read_is_answered_with_whatever_the_node_says() {
+        let mut transport = Transport::bind(NodeId::new(1), any_port()).unwrap();
+        let mut client = TcpStream::connect(transport.local_addr()).unwrap();
+        let asker = thread::spawn(move || roundtrip(&mut client, &Frame::LocalRead(b"k".to_vec())));
+        match transport.recv_timeout(Duration::from_secs(5)) {
+            Some(Inbound::LocalRead { key, reply }) => {
+                assert_eq!(key, b"k");
+                reply
+                    .send(ClientReply::NotLeader {
+                        leader: Some(NodeId::new(3)),
+                    })
+                    .unwrap();
+            }
+            other => panic!("expected a local read, got {other:?}"),
+        }
+        assert_eq!(
+            asker.join().unwrap(),
+            Frame::Reply(ClientReply::NotLeader {
+                leader: Some(NodeId::new(3))
+            })
+        );
+        transport.shutdown();
+    }
+
+    #[test]
+    fn a_request_the_node_abandons_is_told_to_retry() {
+        let mut transport = Transport::bind(NodeId::new(1), any_port()).unwrap();
+        let mut client = TcpStream::connect(transport.local_addr()).unwrap();
+        let asker = thread::spawn(move || roundtrip(&mut client, &Frame::Request(put_request(1))));
+        match transport.recv_timeout(Duration::from_secs(5)) {
+            Some(Inbound::Request { reply, .. }) => drop(reply),
+            other => panic!("expected a request, got {other:?}"),
+        }
+        assert_eq!(asker.join().unwrap(), Frame::Reply(ClientReply::Retry));
         transport.shutdown();
     }
 }
