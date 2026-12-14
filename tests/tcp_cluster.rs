@@ -20,6 +20,7 @@ use ballot::net::client::TcpClient;
 use ballot::types::NodeId;
 
 const NODE: &str = env!("CARGO_BIN_EXE_ballot-node");
+const CLIENT: &str = env!("CARGO_BIN_EXE_ballot-client");
 
 /// How long any one wait may take. Generous, so a slow CI machine does not
 /// fail a test that is only slow.
@@ -251,4 +252,31 @@ fn three_processes_elect_a_leader_and_replicate_a_write() {
     for id in 1..=3 {
         cluster.wait_for_value(id, "greeting", None);
     }
+}
+
+#[test]
+fn the_command_line_client_writes_and_reads_through_the_cluster() {
+    let mut cluster = Cluster::start("cli", 3);
+    cluster.wait_for_leader(None);
+    let nodes = peer_list(&cluster.addrs);
+    let run = |args: &[&str]| {
+        Command::new(CLIENT)
+            .args(["--nodes", &nodes, "--timeout-secs", "30"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let put = run(&["put", "color", "blue"]);
+    assert!(put.status.success());
+    assert_eq!(String::from_utf8_lossy(&put.stdout).trim(), "OK");
+    let get = run(&["get", "color"]);
+    assert!(get.status.success());
+    assert_eq!(String::from_utf8_lossy(&get.stdout).trim(), "blue");
+    cluster.wait_for_value(2, "color", Some("blue"));
+    let local = run(&["local-get", "2", "color"]);
+    assert_eq!(String::from_utf8_lossy(&local.stdout).trim(), "blue");
+    let missing = run(&["get", "nothing"]);
+    assert_eq!(missing.status.code(), Some(3));
+    assert_eq!(run(&["frob"]).status.code(), Some(2));
 }
