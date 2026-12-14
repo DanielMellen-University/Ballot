@@ -12,8 +12,9 @@ use std::fmt;
 
 use crate::election::{RequestVote, RequestVoteReply};
 use crate::log::Entry;
-use crate::raft::{AppendEntries, AppendEntriesReply};
+use crate::raft::{AppendEntries, AppendEntriesReply, InstallSnapshot, InstallSnapshotReply};
 use crate::storage::codec::{Reader, Writer, decode_entry, encode_entry};
+use crate::storage::{Snapshot, SnapshotMeta};
 use crate::types::{LogIndex, NodeId, Term};
 
 /// Why bytes could not be turned back into a message.
@@ -187,6 +188,68 @@ pub(crate) fn read_append_entries_reply(c: &mut Cursor) -> Result<AppendEntriesR
         success: c.flag()?,
         match_index: c.index()?,
         conflict_index: c.index()?,
+        round: c.u64()?,
+    })
+}
+
+fn put_snapshot(w: &mut Writer, snapshot: &Snapshot) {
+    w.u64(snapshot.meta.last_index.get())
+        .u64(snapshot.meta.last_term.get())
+        .bytes(&snapshot.data)
+        .u64(snapshot.members.len() as u64);
+    for member in &snapshot.members {
+        w.u64(member.get());
+    }
+}
+
+fn read_snapshot(c: &mut Cursor) -> Result<Snapshot> {
+    let meta = SnapshotMeta {
+        last_index: c.index()?,
+        last_term: c.term()?,
+    };
+    let data = c.bytes()?;
+    let count = c.u64()?;
+    let mut members = Vec::new();
+    for _ in 0..count {
+        members.push(c.node()?);
+    }
+    Ok(Snapshot {
+        meta,
+        data,
+        members,
+    })
+}
+
+/// Writes an InstallSnapshot with the whole snapshot in it.
+pub(crate) fn put_install_snapshot(w: &mut Writer, install: &InstallSnapshot) {
+    w.u64(install.term.get())
+        .u64(install.leader_id.get())
+        .u64(install.round);
+    put_snapshot(w, &install.snapshot);
+}
+
+/// Reads an InstallSnapshot.
+pub(crate) fn read_install_snapshot(c: &mut Cursor) -> Result<InstallSnapshot> {
+    Ok(InstallSnapshot {
+        term: c.term()?,
+        leader_id: c.node()?,
+        round: c.u64()?,
+        snapshot: read_snapshot(c)?,
+    })
+}
+
+/// Writes an InstallSnapshot reply.
+pub(crate) fn put_install_snapshot_reply(w: &mut Writer, reply: &InstallSnapshotReply) {
+    w.u64(reply.term.get())
+        .u64(reply.match_index.get())
+        .u64(reply.round);
+}
+
+/// Reads an InstallSnapshot reply.
+pub(crate) fn read_install_snapshot_reply(c: &mut Cursor) -> Result<InstallSnapshotReply> {
+    Ok(InstallSnapshotReply {
+        term: c.term()?,
+        match_index: c.index()?,
         round: c.u64()?,
     })
 }
@@ -373,5 +436,82 @@ mod tests {
             assert_eq!(read_append_entries_reply(&mut c), Ok(reply));
             assert_eq!(c.finish(), Ok(()));
         }
+    }
+
+    fn install(data: Vec<u8>, members: &[u64]) -> InstallSnapshot {
+        InstallSnapshot {
+            term: Term::new(6),
+            leader_id: NodeId::new(1),
+            round: 5,
+            snapshot: Snapshot {
+                meta: SnapshotMeta {
+                    last_index: LogIndex::new(100),
+                    last_term: Term::new(5),
+                },
+                data,
+                members: members.iter().map(|&n| NodeId::new(n)).collect(),
+            },
+        }
+    }
+
+    fn round_trip_install(message: InstallSnapshot) {
+        let mut w = Writer::default();
+        put_install_snapshot(&mut w, &message);
+        let mut c = Cursor::new(&w.0);
+        assert_eq!(read_install_snapshot(&mut c), Ok(message));
+        assert_eq!(c.finish(), Ok(()));
+    }
+
+    #[test]
+    fn snapshots_with_and_without_members_round_trip() {
+        round_trip_install(install(b"state".to_vec(), &[1, 2, 3]));
+        round_trip_install(install(Vec::new(), &[]));
+    }
+
+    #[test]
+    fn a_snapshot_of_a_real_store_round_trips_and_restores() {
+        use crate::kv::KvStore;
+        let mut store = KvStore::new();
+        for i in 1..=5u64 {
+            let command = client_put(1, i, &format!("k{i}"), &format!("v{i}"));
+            store.apply(&Entry::new(LogIndex::new(i), Term::new(2), command));
+        }
+        let mut message = install(Vec::new(), &[1, 2, 3]);
+        message.snapshot = store.snapshot(Term::new(2));
+        let mut w = Writer::default();
+        put_install_snapshot(&mut w, &message);
+        let mut c = Cursor::new(&w.0);
+        let got = read_install_snapshot(&mut c).unwrap();
+        assert_eq!(KvStore::restore(&got.snapshot), Ok(store));
+    }
+
+    #[test]
+    fn a_one_megabyte_snapshot_round_trips() {
+        let data = (0..1 << 20).map(|i| (i % 251) as u8).collect();
+        round_trip_install(install(data, &[1, 2, 3]));
+    }
+
+    #[test]
+    fn a_snapshot_cut_anywhere_is_truncated() {
+        let mut w = Writer::default();
+        put_install_snapshot(&mut w, &install(b"state".to_vec(), &[1, 2]));
+        for cut in 0..w.0.len() {
+            let mut c = Cursor::new(&w.0[..cut]);
+            assert_eq!(read_install_snapshot(&mut c), Err(WireError::Truncated));
+        }
+    }
+
+    #[test]
+    fn snapshot_replies_round_trip() {
+        let reply = InstallSnapshotReply {
+            term: Term::new(6),
+            match_index: LogIndex::new(100),
+            round: 12,
+        };
+        let mut w = Writer::default();
+        put_install_snapshot_reply(&mut w, &reply);
+        let mut c = Cursor::new(&w.0);
+        assert_eq!(read_install_snapshot_reply(&mut c), Ok(reply));
+        assert_eq!(c.finish(), Ok(()));
     }
 }
