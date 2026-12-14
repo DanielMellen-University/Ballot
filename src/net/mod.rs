@@ -2,10 +2,12 @@
 //!
 //! - [`frame`] cuts a byte stream into length-prefixed frames.
 //! - [`clock`] turns wall-clock time into Raft ticks.
+//! - [`node`] runs a Raft node against real time and sockets.
 //! - [`transport`] listens for connections and delivers what they send.
 //! - [`wire`] encodes Raft messages as bytes.
 
 pub mod clock;
 pub mod frame;
+pub mod node;
 pub mod transport;
 pub mod wire;
