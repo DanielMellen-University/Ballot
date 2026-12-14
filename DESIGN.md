@@ -39,6 +39,13 @@ These decisions only change if Daniel changes them. The order of backlog items c
    - A new leader waits until its own no-op commits before it picks a read index, because until then its commit index may lag what older leaders committed.
    - Reads held by a leader that steps down, crashes or restarts fail, and the client retries on the new leader.
 8. **Membership changes.** Nodes are added or removed one at a time while the cluster runs. Changing several at once can split the cluster into two groups that each think they have a majority, which can elect two leaders.
+   - The member list is a log entry, `Command::Membership`, that holds the whole new list. A node uses the latest one in its log as soon as the entry is appended, before it commits, and counts majorities, votes and acknowledgements against that list. If a leader's uncommitted entry is cut from a follower's log, the follower goes back to the list before it.
+   - One change at a time. The leader refuses a change until the last Membership entry has committed. A new leader also waits until an entry from its own term has committed, because until then it cannot tell whether an older leader's change is already committed.
+   - Every single-node change keeps the old and new majorities overlapping, so no two groups can win an election in the same term.
+   - A new node first joins as a learner. The leader sends it the log, or a snapshot, without counting it. It is added once it holds everything committed. A learner that stops making progress is dropped so it cannot block later changes.
+   - A snapshot records the member list as of its last entry, since the entry may be inside the part of the log it replaced.
+   - A removed leader keeps leading but does not count itself in any majority. It steps down after the change commits, and the remaining nodes elect a new leader. A node that is not in its own list never campaigns.
+   - A removed node may never hear that it was removed and keep campaigning. A node that heard from a leader less than one minimum election timeout ago ignores vote requests, and a leader ignores them while it leads, so the stray node cannot depose a working leader.
 9. **Networks.**
    - Simulated network: one process passes messages between nodes and can drop, delay and reorder them or split the cluster into partitions, using a fixed random seed. The same seed replays the same message order every run, so a failure can be reproduced exactly.
    - Real TCP: the same messages over TCP sockets, for running nodes on Ghost and battlestation.
