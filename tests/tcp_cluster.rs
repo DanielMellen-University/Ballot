@@ -312,3 +312,10 @@ fn the_cluster_keeps_serving_after_the_leader_dies_and_the_node_rejoins() {
     cluster.wait_for_leader(None);
     assert_eq!(client.get(b"after").unwrap(), Some(b"2".to_vec()));
 }
+
+#[test]
+fn a_node_refuses_bad_arguments() {
+    let output = Command::new(NODE).arg("--id").arg("0").output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("usage:"));
+}
