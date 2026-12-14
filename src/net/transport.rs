@@ -206,6 +206,14 @@ fn send_loop(
     let mut delay = RECONNECT_MIN;
     while !stop.load(Ordering::SeqCst) {
         match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(stream) if is_self_connection(&stream) => {
+                // Connecting to a local port nobody listens on can loop back
+                // to the connecting socket itself. It would hold the peer's
+                // port and keep the peer from starting there.
+                drop(stream);
+                sleep_unless_stopped(delay, &stop);
+                delay = (delay * 2).min(RECONNECT_MAX);
+            }
             Ok(stream) => {
                 connects.fetch_add(1, Ordering::SeqCst);
                 delay = RECONNECT_MIN;
@@ -220,6 +228,11 @@ fn send_loop(
             }
         }
     }
+}
+
+/// True when a socket ended up connected to its own address.
+fn is_self_connection(stream: &TcpStream) -> bool {
+    matches!((stream.local_addr(), stream.peer_addr()), (Ok(local), Ok(peer)) if local == peer)
 }
 
 /// Sleeps for `total` but wakes early when the transport stops.
@@ -533,6 +546,13 @@ mod tests {
             .count();
         assert!(dropped > 0);
         a.shutdown();
+    }
+
+    #[test]
+    fn an_ordinary_connection_is_not_a_self_connection() {
+        let listener = TcpListener::bind(any_port()).unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        assert!(!is_self_connection(&stream));
     }
 
     #[test]
