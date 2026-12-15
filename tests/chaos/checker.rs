@@ -8,7 +8,7 @@ use std::fmt;
 
 use ballot::{
     consensus::Role,
-    types::{NodeId, Term},
+    types::{LogIndex, NodeId, Term},
 };
 
 use crate::view::NodeView;
@@ -38,6 +38,17 @@ pub struct Checker {
     terms: BTreeMap<NodeId, Term>,
     /// Who each node voted for in each term, once it has voted.
     votes: BTreeMap<(NodeId, Term), NodeId>,
+    /// The first committed entry seen at each index. Nothing may ever
+    /// differ from it. The digest is unknown for entries only seen as the
+    /// last entry of a snapshot.
+    committed: BTreeMap<LogIndex, Committed>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Committed {
+    term: Term,
+    digest: Option<u64>,
+    seen_by: NodeId,
 }
 
 impl Checker {
@@ -47,6 +58,7 @@ impl Checker {
             log_shape(v)?;
         }
         log_matching(views)?;
+        self.state_machine_safety(views)?;
         self.term_monotonicity(views)?;
         self.vote_stability(views)?;
         self.election_safety(views)
@@ -55,6 +67,59 @@ impl Checker {
     /// The leader seen for each term so far.
     pub fn leaders(&self) -> &BTreeMap<Term, NodeId> {
         &self.leaders
+    }
+
+    /// State machine safety: once an entry is committed at an index, no
+    /// node ever commits or applies a different one there.
+    fn state_machine_safety(&mut self, views: &[NodeView]) -> Result<(), Violation> {
+        for v in views {
+            if v.snapshot_index != LogIndex::ZERO {
+                self.commit(v.id, v.snapshot_index, v.snapshot_term, None)?;
+            }
+            for s in v.committed().chain(&v.applied) {
+                self.commit(v.id, s.index, s.term, Some(s.digest))?;
+            }
+            let applied = v.applied.len() as u64;
+            if v.snapshot_index.get() + applied > v.commit.get() {
+                return violation(
+                    "state machine safety",
+                    format!("{} applied past its commit index {}", v.id, v.commit),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn commit(
+        &mut self,
+        node: NodeId,
+        index: LogIndex,
+        term: Term,
+        digest: Option<u64>,
+    ) -> Result<(), Violation> {
+        let seen = self.committed.entry(index).or_insert(Committed {
+            term,
+            digest,
+            seen_by: node,
+        });
+        let digests_differ = matches!((seen.digest, digest), (Some(a), Some(b)) if a != b);
+        if seen.term != term || digests_differ {
+            return violation(
+                "state machine safety",
+                format!(
+                    "index {index} is term {} on {} but term {term} on {node}{}",
+                    seen.term,
+                    seen.seen_by,
+                    if seen.term == term {
+                        " with another command"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+        }
+        seen.digest = seen.digest.or(digest);
+        Ok(())
     }
 
     /// A node's term never goes down, restarts included.
@@ -345,5 +410,76 @@ mod tests {
         let mut early = with_log(follower(1, 1), &[(1, 1)]);
         early.commit = ballot::types::LogIndex::new(2);
         assert_eq!(c.observe(&[early]).unwrap_err().rule, "log shape");
+    }
+
+    fn committing(mut v: NodeView, commit: u64) -> NodeView {
+        v.commit = ballot::types::LogIndex::new(commit);
+        v.applied = v.log.iter().take(commit as usize).copied().collect();
+        v
+    }
+
+    #[test]
+    fn nodes_that_commit_the_same_entries_agree() {
+        let mut c = Checker::default();
+        let a = committing(with_log(follower(1, 2), &[(1, 1), (2, 2), (2, 3)]), 3);
+        let b = committing(with_log(follower(2, 2), &[(1, 1), (2, 2)]), 2);
+        c.observe(&[a.clone(), b]).unwrap();
+        let later = committing(with_log(follower(2, 2), &[(1, 1), (2, 2), (2, 3)]), 3);
+        c.observe(&[a, later]).unwrap();
+    }
+
+    #[test]
+    fn a_committed_entry_that_changes_later_is_caught() {
+        let mut c = Checker::default();
+        c.observe(&[committing(with_log(follower(1, 1), &[(1, 1), (1, 2)]), 2)])
+            .unwrap();
+        let rewritten = committing(with_log(follower(1, 3), &[(1, 1), (3, 5)]), 2);
+        let err = c.observe(&[rewritten]).unwrap_err();
+        assert_eq!(err.rule, "state machine safety");
+        assert!(
+            err.detail
+                .contains("index 2 is term 1 on n1 but term 3 on n1"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn two_nodes_committing_different_commands_at_one_index_are_caught() {
+        let mut c = Checker::default();
+        let a = committing(with_log(follower(1, 1), &[(1, 7)]), 1);
+        let b = committing(with_log(follower(2, 1), &[(1, 8)]), 1);
+        c.observe(&[a]).unwrap();
+        let err = c.observe(&[b]).unwrap_err();
+        assert!(err.detail.contains("with another command"), "{err}");
+    }
+
+    #[test]
+    fn an_applied_entry_that_differs_from_the_committed_one_is_caught() {
+        let mut c = Checker::default();
+        c.observe(&[committing(with_log(follower(1, 1), &[(1, 7)]), 1)])
+            .unwrap();
+        let mut b = committing(with_log(follower(2, 1), &[(1, 7)]), 1);
+        b.applied[0].digest = 99;
+        assert_eq!(c.observe(&[b]).unwrap_err().rule, "state machine safety");
+    }
+
+    #[test]
+    fn a_snapshot_must_match_what_was_committed_and_cannot_apply_past_commit() {
+        let mut c = Checker::default();
+        c.observe(&[committing(with_log(follower(1, 2), &[(1, 1), (2, 2)]), 2)])
+            .unwrap();
+        let mut snap = view(2);
+        snap.term = Term::new(2);
+        snap.snapshot_index = ballot::types::LogIndex::new(2);
+        snap.snapshot_term = Term::new(2);
+        snap.commit = snap.snapshot_index;
+        c.observe(&[snap.clone()]).unwrap();
+        snap.snapshot_term = Term::new(1);
+        assert_eq!(c.observe(&[snap]).unwrap_err().rule, "state machine safety");
+
+        let mut ahead = with_log(follower(3, 1), &[(1, 1)]);
+        ahead.applied = ahead.log.clone();
+        let err = Checker::default().observe(&[ahead]).unwrap_err();
+        assert!(err.detail.contains("applied past its commit"), "{err}");
     }
 }
