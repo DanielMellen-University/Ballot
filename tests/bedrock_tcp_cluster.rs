@@ -290,6 +290,20 @@ fn the_command_line_client_writes_and_reads_through_the_cluster() {
 }
 
 #[test]
+fn each_node_keeps_its_state_in_a_bedrock_journal() {
+    let mut cluster = Cluster::start("journals", 3);
+    cluster.wait_for_leader(None);
+    let mut client = cluster.client();
+    client.put(b"k", b"v").unwrap();
+    for id in 1..=3 {
+        cluster.wait_for_value(id, "k", Some("v"));
+        let dir = cluster.dir.0.join(format!("n{id}"));
+        assert!(dir.join("raftlog").is_file(), "n{id} has no raftlog");
+        assert!(!dir.join("log").exists(), "n{id} wrote Ballot's own log");
+    }
+}
+
+#[test]
 fn the_cluster_keeps_serving_after_the_leader_dies_and_the_node_rejoins() {
     let mut cluster = Cluster::start("failover", 3);
     let first = cluster.wait_for_leader(None);
