@@ -5,8 +5,8 @@
 //! module puts all of that behind one trait so the node code never knows
 //! which backend it runs on. [`MemStorage`] keeps everything in memory for
 //! tests, and [`DiskStorage`] keeps it in files so a node can restart from
-//! them. With the `bedrock` feature, [`BedrockStorage`] keeps the same state
-//! in Bedrock's raft log.
+//! them. With the `bedrock` feature, `BedrockStorage` keeps the same state in
+//! Bedrock's raft log.
 
 #[cfg(feature = "bedrock")]
 mod bedrock;
@@ -15,6 +15,8 @@ mod disk;
 mod error;
 mod memory;
 
+#[cfg(feature = "bedrock")]
+pub use bedrock::BedrockStorage;
 pub use disk::{DiskStorage, Durability};
 pub use error::StorageError;
 pub use memory::MemStorage;
