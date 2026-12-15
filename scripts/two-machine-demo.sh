@@ -29,6 +29,7 @@
 #   BALLOT_BASE_PORT  node N listens on this port plus N (default 7000)
 #   BALLOT_BIN        directory holding ballot-node and ballot-client
 #   BALLOT_RUN        directory for the cluster file, data, logs and pids
+#   BALLOT_TIMEOUT_SECS  how long a client command waits for the cluster (15)
 
 set -euo pipefail
 
@@ -39,6 +40,7 @@ BALLOT_LAYOUT="${BALLOT_LAYOUT:-3}"
 BALLOT_BASE_PORT="${BALLOT_BASE_PORT:-7000}"
 BALLOT_BIN="${BALLOT_BIN:-$root/target/release}"
 BALLOT_RUN="${BALLOT_RUN:-$root/demo-run}"
+BALLOT_TIMEOUT_SECS="${BALLOT_TIMEOUT_SECS:-15}"
 
 die() {
   echo "two-machine-demo: $*" >&2
@@ -193,7 +195,8 @@ client() {
   [[ -x "$BALLOT_BIN/ballot-client" ]] ||
     die "no ballot-client in $BALLOT_BIN, run cargo build --release first"
   write_cluster
-  "$BALLOT_BIN/ballot-client" --cluster "$(conf)" "$@"
+  "$BALLOT_BIN/ballot-client" --cluster "$(conf)" \
+    --timeout-secs "$BALLOT_TIMEOUT_SECS" "$@"
 }
 
 # The machine node $1 is on, a or b.
@@ -268,7 +271,7 @@ fail() {
 wait_for_copy() {
   local got="" try
   for try in $(seq 1 100); do
-    got="$(client --timeout-secs 5 local-get "$1" "$2" 2>/dev/null || true)"
+    got="$(BALLOT_TIMEOUT_SECS=5 client local-get "$1" "$2" 2>/dev/null || true)"
     [[ "$got" == "$3" ]] && return
     sleep 0.2
   done
@@ -290,7 +293,7 @@ cmd_local() {
   cmd_start b
 
   echo "== write on A, read on B"
-  client --timeout-secs 20 put greeting hello >/dev/null
+  BALLOT_TIMEOUT_SECS=20 client put greeting hello >/dev/null
   for id in $nodes_b; do
     wait_for_copy "$id" greeting hello
   done
@@ -300,7 +303,7 @@ cmd_local() {
 
   echo "== kill n$first_a on A"
   cmd_kill "$first_a"
-  client --timeout-secs 20 put after kill >/dev/null
+  BALLOT_TIMEOUT_SECS=20 client put after kill >/dev/null
   got="$(client get greeting)"
   [[ "$got" == hello ]] || fail "greeting is \"$got\" after the kill"
   for id in $nodes_a $nodes_b; do
