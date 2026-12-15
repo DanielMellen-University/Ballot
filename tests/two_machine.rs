@@ -11,6 +11,7 @@ use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,6 +25,8 @@ const NODE: &str = env!("CARGO_BIN_EXE_ballot-node");
 /// How long any one wait may take. Generous, so a slow CI machine does not
 /// fail a test that is only slow.
 const PATIENCE: Duration = Duration::from_secs(45);
+
+static NEXT_CLIENT: AtomicU64 = AtomicU64::new(1);
 
 /// One of the two machines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,7 +198,9 @@ impl Layout {
             .collect();
         nodes.sort();
         let nodes = nodes.into_iter().map(|(_, id, addr)| (id, addr)).collect();
-        TcpClient::new(ClientId::new(77), nodes).with_deadline(PATIENCE)
+        // Every client gets its own id: the nodes drop a repeat of a request id.
+        let id = NEXT_CLIENT.fetch_add(1, Ordering::Relaxed);
+        TcpClient::new(ClientId::new(id), nodes).with_deadline(PATIENCE)
     }
 
     /// Waits until exactly one live node says it leads and every live node
@@ -242,6 +247,21 @@ impl Layout {
     }
 }
 
+impl Layout {
+    fn kill(&mut self, id: u64) {
+        let slot = &mut self.procs[id as usize - 1];
+        slot.take().expect("node is running").kill();
+    }
+
+    fn alive(&self) -> Vec<u64> {
+        (1..)
+            .zip(&self.procs)
+            .filter(|(_, p)| p.is_some())
+            .map(|(id, _)| id)
+            .collect()
+    }
+}
+
 #[test]
 fn a_write_on_one_side_is_read_on_the_other() {
     let mut layout = Layout::start("sides", &[Side::A, Side::A, Side::B]);
@@ -259,5 +279,38 @@ fn a_write_on_one_side_is_read_on_the_other() {
     assert_eq!(reader.put(b"reply", b"hi").unwrap(), None);
     for id in layout.ids_on(Side::A) {
         layout.wait_for_value(id, "reply", Some("hi"));
+    }
+}
+
+#[test]
+fn killing_any_one_node_keeps_a_majority_serving() {
+    for victim in 1..=3 {
+        let mut layout = Layout::start("kill-one", &[Side::A, Side::A, Side::B]);
+        layout.wait_for_leader();
+        let mut client = layout.client_on(Side::A);
+        client.put(b"before", b"1").unwrap();
+        for id in layout.alive() {
+            layout.wait_for_value(id, "before", Some("1"));
+        }
+
+        layout.kill(victim);
+        // A write from each side goes through the two nodes left, and each
+        // survivor ends up with both.
+        let mut near = layout.client_on(Side::A);
+        let mut far = layout.client_on(Side::B);
+        assert_eq!(near.put(b"after", b"2").unwrap(), None, "kill n{victim}");
+        assert_eq!(
+            far.get(b"after").unwrap(),
+            Some(b"2".to_vec()),
+            "kill n{victim}"
+        );
+        assert_eq!(
+            far.get(b"before").unwrap(),
+            Some(b"1".to_vec()),
+            "kill n{victim}"
+        );
+        for id in layout.alive() {
+            layout.wait_for_value(id, "after", Some("2"));
+        }
     }
 }
