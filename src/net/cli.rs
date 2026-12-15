@@ -23,6 +23,29 @@ pub enum Peers {
     Stdin,
 }
 
+/// Where a node keeps its term, vote, log and snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StorageKind {
+    /// Ballot's own files, see [`crate::storage::DiskStorage`].
+    #[default]
+    Disk,
+    /// Bedrock's raft log. Needs the `bedrock` feature.
+    Bedrock,
+}
+
+impl StorageKind {
+    fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "disk" => Ok(Self::Disk),
+            "bedrock" if cfg!(feature = "bedrock") => Ok(Self::Bedrock),
+            "bedrock" => {
+                Err("this build has no Bedrock storage, build with --features bedrock".into())
+            }
+            other => Err(format!("--storage is disk or bedrock, got {other:?}")),
+        }
+    }
+}
+
 /// What `ballot-node` was asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeArgs {
@@ -34,12 +57,13 @@ pub struct NodeArgs {
     /// Entries between snapshots, or `None` for never.
     pub snapshot_every: Option<u64>,
     pub durability: Durability,
+    pub storage: StorageKind,
 }
 
 /// The usage text for `ballot-node`.
 pub const NODE_USAGE: &str = "usage: ballot-node --id N [--listen HOST:PORT] --data-dir DIR \
 (--peers 1=HOST:PORT,2=HOST:PORT,... | --cluster FILE | --peers-stdin) \
-[--tick-ms 20] [--snapshot-every 1000] [--buffered]";
+[--tick-ms 20] [--snapshot-every 1000] [--buffered] [--storage disk|bedrock]";
 
 /// Resolves `text` to one socket address.
 pub fn parse_addr(text: &str) -> Result<SocketAddr, String> {
@@ -140,6 +164,7 @@ impl NodeArgs {
         let mut tick = Duration::from_millis(20);
         let mut snapshot_every = Some(1000);
         let mut durability = Durability::Fsync;
+        let mut storage = StorageKind::Disk;
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
@@ -162,6 +187,7 @@ impl NodeArgs {
                     snapshot_every = (n > 0).then_some(n);
                 }
                 "--buffered" => durability = Durability::Buffered,
+                "--storage" => storage = StorageKind::parse(&value("--storage")?)?,
                 other => return Err(format!("unknown argument {other:?}")),
             }
         }
@@ -187,6 +213,7 @@ impl NodeArgs {
             tick,
             snapshot_every,
             durability,
+            storage,
         })
     }
 }
@@ -340,6 +367,23 @@ mod tests {
                 .contains("cannot read the cluster file")
         );
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_storage_backend_is_chosen_by_name() {
+        let line = "--id 1 --listen 127.0.0.1:0 --data-dir d --peers-stdin";
+        let parsed = NodeArgs::parse(args(line)).unwrap();
+        assert_eq!(parsed.storage, StorageKind::Disk);
+        let parsed = NodeArgs::parse(args(&format!("{line} --storage disk"))).unwrap();
+        assert_eq!(parsed.storage, StorageKind::Disk);
+        let err = NodeArgs::parse(args(&format!("{line} --storage sqlite"))).unwrap_err();
+        assert!(err.contains("disk or bedrock"));
+        let bedrock = NodeArgs::parse(args(&format!("{line} --storage bedrock")));
+        if cfg!(feature = "bedrock") {
+            assert_eq!(bedrock.unwrap().storage, StorageKind::Bedrock);
+        } else {
+            assert!(bedrock.unwrap_err().contains("--features bedrock"));
+        }
     }
 
     #[test]
