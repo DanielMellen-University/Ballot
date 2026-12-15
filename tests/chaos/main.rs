@@ -7,3 +7,4 @@
 //! from the seed, so a failing seed replays the same run.
 
 mod rng;
+mod view;
