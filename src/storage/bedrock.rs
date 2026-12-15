@@ -13,7 +13,7 @@ use bedrock::raftlog::{
 };
 
 use super::codec;
-use super::{Durability, HardState, Result, Snapshot, SnapshotMeta, Storage, StorageError};
+use super::{Durability, HardState, Reopen, Result, Snapshot, SnapshotMeta, Storage, StorageError};
 use crate::log::Entry;
 use crate::types::{LogIndex, NodeId, Term};
 
@@ -116,6 +116,20 @@ impl From<RaftLogError> for StorageError {
                 reason,
             },
         }
+    }
+}
+
+/// Closes the journal and opens it again, the way a restarted process would.
+/// Anything not written through a storage call is gone.
+impl<M: Medium + Clone> Reopen for BedrockStorage<M> {
+    fn reopen(self) -> Result<Self> {
+        let BedrockStorage {
+            store,
+            medium,
+            durability,
+        } = self;
+        drop(store);
+        BedrockStorage::open_on(medium, durability)
     }
 }
 
@@ -273,6 +287,23 @@ mod tests {
         assert_eq!(store.term_at(LogIndex::new(3)).unwrap(), Term::new(2));
         let got = store.entries(LogIndex::new(2), LogIndex::new(4)).unwrap();
         assert_eq!(got, vec![put(2, 1), put(3, 2)]);
+    }
+
+    #[test]
+    fn reopening_keeps_state_and_drops_nothing_that_was_synced() {
+        let mut store = BedrockStorage::in_memory();
+        store
+            .save_hard_state(HardState {
+                term: Term::new(3),
+                voted_for: Some(NodeId::new(2)),
+            })
+            .unwrap();
+        store.append(&[put(1, 3), put(2, 3)]).unwrap();
+        store.kv_put(b"k", b"v").unwrap();
+        let store = store.reopen().unwrap();
+        assert_eq!(store.hard_state().unwrap().voted_for, Some(NodeId::new(2)));
+        assert_eq!(store.last_index().unwrap(), LogIndex::new(2));
+        assert_eq!(store.kv_get(b"k").unwrap(), Some(b"v".to_vec()));
     }
 
     #[test]
