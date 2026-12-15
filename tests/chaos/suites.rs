@@ -97,3 +97,33 @@ fn disk_everything() {
     let totals = run_suite::<Disk>(&DISK_EVERYTHING);
     assert!(totals.stats.restarts > 10 && totals.stats.compactions > 20);
 }
+
+#[cfg(feature = "bedrock")]
+mod bedrock {
+    use super::*;
+    use crate::backend::Bedrock;
+
+    pub const BEDROCK_THREE: Suite = Suite {
+        name: "bedrock_three",
+        seeds: 8000..8012,
+        config: || Config::new(3, 1200),
+    };
+
+    #[test]
+    fn bedrock_three() {
+        let totals = run_suite::<Bedrock>(&BEDROCK_THREE);
+        assert!(totals.stats.restarts > 10, "{}", totals.stats.restarts);
+    }
+
+    pub const BEDROCK_EVERYTHING: Suite = Suite {
+        name: "bedrock_everything",
+        seeds: 9000..9012,
+        config: || Config::new(3, 1500).with_membership().with_compaction(),
+    };
+
+    #[test]
+    fn bedrock_everything() {
+        let totals = run_suite::<Bedrock>(&BEDROCK_EVERYTHING);
+        assert!(totals.stats.restarts > 10 && totals.stats.compactions > 10);
+    }
+}
