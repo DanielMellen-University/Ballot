@@ -43,5 +43,54 @@ make_machines() {
   ip netns exec mb ip link set lo up
 }
 
+work="$(mktemp -d)"
+mkdir -p "$work/a" "$work/b"
+
+# Runs the demo script as machine A or machine B, each with its own run folder.
+on_a() {
+  ip netns exec ma env BALLOT_RUN="$work/a" BALLOT_HOST_A="$addr_a" BALLOT_HOST_B="$addr_b" \
+    "$here/two-machine-demo.sh" "$@"
+}
+on_b() {
+  ip netns exec mb env BALLOT_RUN="$work/b" BALLOT_HOST_A="$addr_a" BALLOT_HOST_B="$addr_b" \
+    "$here/two-machine-demo.sh" "$@"
+}
+
+cleanup() {
+  on_a stop >/dev/null 2>&1 || true
+  on_b stop >/dev/null 2>&1 || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+# Waits until `$1 local-get NODE KEY` prints WANT, for up to 20 seconds.
+wait_for_copy() {
+  local machine="$1" node="$2" key="$3" want="$4" got="" try
+  for try in $(seq 1 100); do
+    got="$(BALLOT_TIMEOUT_SECS=5 "$machine" local-get "$node" "$key" 2>/dev/null || true)"
+    [[ "$got" == "$want" ]] && return
+    sleep 0.2
+  done
+  fail "n$node has \"$got\" for $key, wanted \"$want\""
+}
+
 make_machines
 echo "two machines: A $addr_a, B $addr_b"
+
+echo "== check and start"
+on_a check a
+on_b check b
+on_a start a
+on_b start b
+
+echo "== write on A, read on B"
+on_a put greeting hello >/dev/null
+wait_for_copy on_b 3 greeting hello
+[[ "$(on_b get greeting)" == hello ]] || fail "B read the wrong value through the leader"
+echo "B holds greeting=hello"
+echo PASS
