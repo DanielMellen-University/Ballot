@@ -93,4 +93,17 @@ on_a put greeting hello >/dev/null
 wait_for_copy on_b 3 greeting hello
 [[ "$(on_b get greeting)" == hello ]] || fail "B read the wrong value through the leader"
 echo "B holds greeting=hello"
+
+echo "== kill n1 on A, then write from B"
+on_a kill 1
+on_b put after kill >/dev/null
+[[ "$(on_a get greeting)" == hello ]] || fail "greeting was lost with n1"
+wait_for_copy on_a 2 after kill
+wait_for_copy on_b 3 after kill
+echo "n2 and n3 serve and agree without n1"
+
+echo "== restart n1"
+on_a restart 1
+wait_for_copy on_a 1 after kill
+echo "n1 caught up"
 echo PASS
