@@ -99,3 +99,15 @@ fn bad_options_exit_with_2() {
         assert!(out.stdout.is_empty(), "{args:?}");
     }
 }
+
+#[test]
+fn the_readme_shows_the_output_of_the_default_run() {
+    let readme = include_str!("../README.md");
+    let start = readme
+        .find("ballot simulation: 3 nodes, seed 1, reliable network\n")
+        .expect("README shows a simulation transcript");
+    let end = start + readme[start..].find("\n```").expect("end of the block");
+    let shown = &readme[start..end + 1];
+    let out = sim(&[]);
+    assert_eq!(shown, text(&out.stdout));
+}
