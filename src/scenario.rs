@@ -399,3 +399,57 @@ fn join(ids: &[NodeId]) -> String {
 fn show(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_seed_replays_the_same_transcript() {
+        let opts = SimOptions {
+            seed: 11,
+            ..SimOptions::default()
+        };
+        assert_eq!(simulate(&opts), simulate(&opts));
+    }
+
+    #[test]
+    fn every_size_and_network_ends_with_all_nodes_agreeing() {
+        for nodes in [3, 5, 9] {
+            for lossy in [false, true] {
+                for seed in 0..12 {
+                    let opts = SimOptions {
+                        nodes,
+                        seed,
+                        lossy,
+                        ..SimOptions::default()
+                    };
+                    let story =
+                        simulate(&opts).unwrap_or_else(|e| panic!("{nodes} {seed} {lossy}: {e}"));
+                    let agree = format!("all {nodes} nodes agree on 4 keys");
+                    assert!(story.contains(&agree), "{story}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn skipping_faults_leaves_them_out_of_the_story() {
+        let opts = SimOptions {
+            crash_leader: false,
+            partition: false,
+            ..SimOptions::default()
+        };
+        let story = simulate(&opts).unwrap();
+        assert!(!story.contains("crashed"));
+        assert!(!story.contains("cut off"));
+        assert!(story.contains("all 3 nodes agree on 2 keys: count=3 greeting=hello"));
+    }
+
+    #[test]
+    fn the_default_options_are_three_reliable_nodes_with_every_fault() {
+        let opts = SimOptions::default();
+        assert_eq!((opts.nodes, opts.seed, opts.lossy), (3, 1, false));
+        assert!(opts.crash_leader && opts.partition);
+    }
+}
