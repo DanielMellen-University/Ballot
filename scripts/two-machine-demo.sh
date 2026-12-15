@@ -118,6 +118,7 @@ start_node() {
   nohup "$BALLOT_BIN/ballot-node" --id "$id" --cluster "$(conf)" \
     --data-dir "$BALLOT_RUN/data/n$id" >>"$log" 2>&1 &
   echo $! >"$BALLOT_RUN/n$id.pid"
+  disown
   local waited
   for waited in $(seq 1 50); do
     if tail -n +"$((seen + 1))" "$log" | grep -q '^listening '; then
