@@ -20,6 +20,10 @@ fn main() -> ExitCode {
         println!("{CLIENT_HELP}");
         return ExitCode::SUCCESS;
     }
+    if raw.iter().any(|a| a == "--version" || a == "-V") {
+        println!("ballot-client {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     let args = match ClientArgs::parse(raw) {
         Ok(args) => args,
         Err(err) => {

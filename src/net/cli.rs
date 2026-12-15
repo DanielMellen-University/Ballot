@@ -86,6 +86,7 @@ options:
   --storage KIND     disk (default) or bedrock, which needs a build with
                      --features bedrock
   -h, --help         print this help
+  -V, --version      print the version
 
 On start the node prints `listening HOST:PORT` and `advertise HOST:PORT`,
 then a line each time its role changes or it takes a snapshot.
@@ -268,6 +269,7 @@ options:
   --client-id N      client id for retry deduplication (default: new each run)
   --timeout-secs N   give up on a request after N seconds (default 15)
   -h, --help         print this help
+  -V, --version      print the version
 
 commands:
   put KEY VALUE      store VALUE under KEY

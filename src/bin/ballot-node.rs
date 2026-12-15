@@ -28,6 +28,10 @@ fn main() -> ExitCode {
         println!("{NODE_HELP}");
         return ExitCode::SUCCESS;
     }
+    if raw.iter().any(|a| a == "--version" || a == "-V") {
+        println!("ballot-node {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     let args = match NodeArgs::parse(raw) {
         Ok(args) => args,
         Err(err) => {
