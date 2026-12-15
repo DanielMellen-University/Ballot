@@ -7,6 +7,7 @@
 #   scripts/two-machine-demo.sh layout     print the cluster file
 #   scripts/two-machine-demo.sh start a    start the nodes that belong on machine A
 #   scripts/two-machine-demo.sh start b    start the nodes that belong on machine B
+#   scripts/two-machine-demo.sh local      run the whole demo on this machine, on loopback
 #   scripts/two-machine-demo.sh check a   check machine A has its binaries and free ports
 #   scripts/two-machine-demo.sh stop       stop every node started from this checkout
 #   scripts/two-machine-demo.sh status     show each node and whether it answers
@@ -257,6 +258,63 @@ cmd_check() {
   return "$ok"
 }
 
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+# Waits until node $1's own copy of key $2 is $3, for up to 20 seconds.
+wait_for_copy() {
+  local got="" try
+  for try in $(seq 1 100); do
+    got="$(client --timeout-secs 5 local-get "$1" "$2" 2>/dev/null || true)"
+    [[ "$got" == "$3" ]] && return
+    sleep 0.2
+  done
+  fail "n$1 has \"$got\" for $2, wanted \"$3\""
+}
+
+# Runs the whole demo on this one machine, with the two "machines" as the
+# loopback addresses 127.0.0.1 and 127.0.0.2. It uses the same cluster file,
+# commands and processes as a run across two machines.
+cmd_local() {
+  export BALLOT_HOST_A=127.0.0.1 BALLOT_HOST_B=127.0.0.2
+  BALLOT_RUN="$(mktemp -d)"
+  trap 'cmd_stop >/dev/null 2>&1; rm -rf "$BALLOT_RUN"' EXIT
+  pick_layout
+  local first_a="${nodes_a%% *}" first_b="${nodes_b%% *}" got id
+
+  echo "== start machine A ($nodes_a) and machine B ($nodes_b)"
+  cmd_start a
+  cmd_start b
+
+  echo "== write on A, read on B"
+  client --timeout-secs 20 put greeting hello >/dev/null
+  for id in $nodes_b; do
+    wait_for_copy "$id" greeting hello
+  done
+  got="$(client get greeting)"
+  [[ "$got" == hello ]] || fail "a read through the leader gave \"$got\""
+  echo "B's nodes hold greeting=hello"
+
+  echo "== kill n$first_a on A"
+  cmd_kill "$first_a"
+  client --timeout-secs 20 put after kill >/dev/null
+  got="$(client get greeting)"
+  [[ "$got" == hello ]] || fail "greeting is \"$got\" after the kill"
+  for id in $nodes_a $nodes_b; do
+    [[ "$id" == "$first_a" ]] && continue
+    wait_for_copy "$id" after kill
+  done
+  echo "the other nodes still serve and agree"
+
+  echo "== restart n$first_a"
+  cmd_restart "$first_a"
+  wait_for_copy "$first_a" after kill
+  echo "n$first_a caught up"
+  echo "PASS"
+}
+
 main() {
   local command="${1:-}"
   shift || true
@@ -265,6 +323,7 @@ main() {
     start) cmd_start "$@" ;;
     stop) cmd_stop ;;
     check) cmd_check "$@" ;;
+    local) cmd_local ;;
     status) cmd_status ;;
     kill) cmd_kill "$@" ;;
     restart) cmd_restart "$@" ;;
