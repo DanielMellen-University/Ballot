@@ -103,3 +103,71 @@ fn a_synced_write_survives_a_crash() {
     let store = BedrockStorage::open_on(medium, Durability::Fsync).unwrap();
     assert_eq!(store.last_index().unwrap(), idx(3));
 }
+
+fn open(medium: &MemMedium) -> ballot::storage::Result<BedrockStorage<MemMedium>> {
+    BedrockStorage::open_on(medium.clone(), Durability::Fsync)
+}
+
+#[test]
+fn a_journal_cut_mid_record_opens_without_the_torn_entry() {
+    let medium = MemMedium::new();
+    let mut store = open(&medium).unwrap();
+    store.append(&run(1, 2, 1)).unwrap();
+    let whole = medium.bytes().len();
+    store.append(&[entry(3, 1)]).unwrap();
+    let longer = medium.bytes();
+    drop(store);
+
+    for kept in [1, 4, longer.len() - whole - 1] {
+        medium.set_bytes(longer[..whole + kept].to_vec());
+        let store = open(&medium).unwrap();
+        assert_eq!(store.last_index().unwrap(), idx(2), "kept {kept} bytes");
+        assert_eq!(log(&store), run(1, 2, 1));
+    }
+}
+
+#[test]
+fn a_damaged_record_before_the_end_is_reported() {
+    let medium = MemMedium::new();
+    let mut store = open(&medium).unwrap();
+    for i in 1..=4 {
+        store.append(&[entry(i, 1)]).unwrap();
+    }
+    drop(store);
+    let mut bytes = medium.bytes();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0xff;
+    medium.set_bytes(bytes);
+    match open(&medium) {
+        Err(ballot::storage::StorageError::Corrupt { .. }) => {}
+        Err(other) => panic!("expected corruption, got {other:?}"),
+        Ok(_) => panic!("a damaged journal opened"),
+    }
+}
+
+#[test]
+fn a_failed_write_changes_nothing_and_the_store_keeps_working() {
+    let medium = MemMedium::new();
+    let mut store = open(&medium).unwrap();
+    store.append(&run(1, 2, 1)).unwrap();
+    medium.set_fail_writes(true);
+    assert!(store.append(&[entry(3, 1)]).is_err());
+    assert_eq!(store.last_index().unwrap(), idx(2));
+    medium.set_fail_writes(false);
+    store.append(&[entry(3, 1)]).unwrap();
+    let store = store.reopen().unwrap();
+    assert_eq!(log(&store), run(1, 3, 1));
+}
+
+#[test]
+fn a_snapshot_shrinks_the_journal() {
+    let medium = MemMedium::new();
+    let mut store = open(&medium).unwrap();
+    store.append(&run(1, 200, 1)).unwrap();
+    let before = medium.bytes().len();
+    store.save_snapshot(snapshot(190, 1)).unwrap();
+    assert!(medium.bytes().len() < before / 2);
+    let store = store.reopen().unwrap();
+    assert_eq!(store.first_index().unwrap(), idx(191));
+    assert_eq!(log(&store), run(191, 200, 1));
+}
