@@ -136,6 +136,14 @@ pub mod build {
         }
     }
 
+    pub fn leader(n: u64, term: u64) -> NodeView {
+        NodeView {
+            role: Role::Leader,
+            term: Term::new(term),
+            ..view(n)
+        }
+    }
+
     /// A node whose log holds `(term, digest)` entries from index 1.
     pub fn with_log(mut v: NodeView, entries: &[(u64, u64)]) -> NodeView {
         v.log = entries

@@ -6,5 +6,6 @@
 //! membership changes, snapshots and client writes. Everything random comes
 //! from the seed, so a failing seed replays the same run.
 
+mod checker;
 mod rng;
 mod view;
