@@ -3,7 +3,8 @@
 //! - [`types`] has the numbers Raft works with: terms, log indexes and node ids.
 //! - [`log`] has log entries and the commands they carry.
 //! - [`storage`] has the trait a node saves everything through, an
-//!   in-memory backend and a disk backend a node can restart from.
+//!   in-memory backend, a disk backend a node can restart from and, with
+//!   the `bedrock` feature, a backend on Bedrock's raft log.
 //! - [`consensus`] has roles and term changes.
 //! - [`election`] has RequestVote and an election-only cluster.
 //! - [`raft`] has the full node with log replication, snapshots, ReadIndex
