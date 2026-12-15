@@ -30,6 +30,8 @@
 #   BALLOT_BIN        directory holding ballot-node and ballot-client
 #   BALLOT_RUN        directory for the cluster file, data, logs and pids
 #   BALLOT_TIMEOUT_SECS  how long a client command waits for the cluster (15)
+#   BALLOT_STORAGE    disk (default) or bedrock, which needs a build made with
+#                     --features bedrock
 
 set -euo pipefail
 
@@ -41,6 +43,7 @@ BALLOT_BASE_PORT="${BALLOT_BASE_PORT:-7000}"
 BALLOT_BIN="${BALLOT_BIN:-$root/target/release}"
 BALLOT_RUN="${BALLOT_RUN:-$root/demo-run}"
 BALLOT_TIMEOUT_SECS="${BALLOT_TIMEOUT_SECS:-15}"
+BALLOT_STORAGE="${BALLOT_STORAGE:-disk}"
 
 die() {
   echo "two-machine-demo: $*" >&2
@@ -118,7 +121,7 @@ start_node() {
   [[ -f "$log" ]] && seen="$(wc -l <"$log")"
   echo "--- start $(date)" >>"$log"
   nohup "$BALLOT_BIN/ballot-node" --id "$id" --cluster "$(conf)" \
-    --data-dir "$BALLOT_RUN/data/n$id" >>"$log" 2>&1 &
+    --data-dir "$BALLOT_RUN/data/n$id" --storage "$BALLOT_STORAGE" >>"$log" 2>&1 &
   echo $! >"$BALLOT_RUN/n$id.pid"
   disown
   local waited
