@@ -342,6 +342,11 @@ impl ClientArgs {
         let mut client_id = None;
         let mut deadline = Duration::from_secs(15);
         let mut rest = Vec::new();
+        let args: Vec<String> = args.into_iter().collect();
+        let has = |flag: &str| args.iter().any(|a| a == flag);
+        if has("--nodes") && has("--cluster") {
+            return Err("give --nodes or --cluster, not both".into());
+        }
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
             let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
@@ -588,6 +593,17 @@ mod tests {
     }
 
     #[test]
+    fn both_node_sources_are_refused() {
+        for line in [
+            "--cluster x --nodes 1=127.0.0.1:1 get k",
+            "--nodes 1=127.0.0.1:1 --cluster x get k",
+        ] {
+            let e = client(line).unwrap_err();
+            assert!(e.contains("not both"), "{line}: {e}");
+        }
+    }
+
+    #[test]
     fn every_client_command_parses() {
         let nodes = "--nodes 1=127.0.0.1:7001,2=127.0.0.1:7002";
         let parsed = client(&format!(
@@ -651,6 +667,10 @@ mod tests {
             ),
             (format!("{nodes} local-get zero k"), "node ids are numbers"),
             (format!("{nodes} --timeout-secs 0 get k"), "at least 1"),
+            (
+                format!("{nodes} --cluster missing.conf get k"),
+                "give --nodes or --cluster, not both",
+            ),
         ] {
             let err = client(&line).unwrap_err();
             assert!(err.contains(want), "{line:?} gave {err:?}");
