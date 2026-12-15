@@ -127,3 +127,47 @@ mod bedrock {
         assert!(totals.stats.restarts > 10 && totals.stats.compactions > 10);
     }
 }
+
+/// Longer runs over fresh seeds. Ignored by default, run them in release:
+/// `cargo test --release --test chaos -- --ignored --nocapture`
+mod long {
+    use super::*;
+
+    pub const LONG_MEMORY: Suite = Suite {
+        name: "long_memory",
+        seeds: 100_000..100_200,
+        config: || Config::new(5, 4000).with_membership().with_compaction(),
+    };
+
+    #[test]
+    #[ignore = "long, run in release"]
+    fn long_memory() {
+        run_suite::<Memory>(&LONG_MEMORY);
+    }
+
+    pub const LONG_DISK: Suite = Suite {
+        name: "long_disk",
+        seeds: 200_000..200_060,
+        config: || Config::new(3, 4000).with_membership().with_compaction(),
+    };
+
+    #[test]
+    #[ignore = "long, run in release"]
+    fn long_disk() {
+        run_suite::<Disk>(&LONG_DISK);
+    }
+
+    #[cfg(feature = "bedrock")]
+    pub const LONG_BEDROCK: Suite = Suite {
+        name: "long_bedrock",
+        seeds: 300_000..300_060,
+        config: || Config::new(3, 4000).with_membership().with_compaction(),
+    };
+
+    #[cfg(feature = "bedrock")]
+    #[test]
+    #[ignore = "long, run in release"]
+    fn long_bedrock() {
+        run_suite::<crate::backend::Bedrock>(&LONG_BEDROCK);
+    }
+}
