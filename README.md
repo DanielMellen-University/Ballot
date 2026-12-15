@@ -231,7 +231,6 @@ cargo test --release --features bedrock --test chaos -- --ignored --nocapture
 - The member list of a TCP cluster is fixed by `--peers` or `--cluster` when the cluster first starts. Adding and removing members works in the simulator, but is not wired up over the network.
 - There is no authentication or encryption. Run nodes on a trusted network.
 - Keys and values are text on the command line. The store itself handles arbitrary bytes.
-- Joint consensus is not used. Membership changes go one node at a time.
 
 ## How it works
 
