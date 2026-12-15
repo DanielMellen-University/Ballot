@@ -228,6 +228,50 @@ covers a leader removing itself, a removed node that never hears about it, a
 new node catching up from a snapshot, and members surviving a restart from
 disk.
 
+## Chaos tests
+
+`tests/chaos` runs the Raft nodes through random faults on the simulated network and checks Raft's safety rules after every tick. Each seed builds a cluster and runs 1200 to 2000 ticks of faults and client writes: partitions (one node cut off, a minority split off, a single link blocked one way), lost, delayed, reordered and duplicated messages, crashes and restarts, nodes joining and leaving, and snapshots. Then it heals the network, restarts every node, and requires one leader, every join finished and the same committed log on every member.
+
+The rules it checks:
+
+- Election safety: no term ever has two leaders.
+- Log matching: two logs with the same index and term hold the same entry, and the same entries before it.
+- Leader completeness: a new leader holds every entry committed in an earlier term.
+- State machine safety: no index is ever committed or applied with two different entries, on any node, at any time.
+- Terms never go down, a node votes once per term, and a leader only appends to its log.
+
+The checks are plain functions over a summary of each node, and `tests/chaos/checker.rs` has a test with a hand-built violation for each one. Everything random comes from the seed, so a failure prints the seed, the backend, the tick, the rule and the last faults, plus the command that replays it. This is the shape of the report (made up, nothing has failed):
+
+```text
+seed 2017 on memory broke a safety rule at tick 912: election safety: n2 and n4 both lead term 31
+recent faults:
+  t871 Split([n1, n2])
+  ...
+replay: CHAOS_SEED=2017 cargo test --test chaos memory_five -- --nocapture
+```
+
+`CHAOS_SEEDS=5000..5200` runs a different range of a suite.
+
+The seeds in `cargo test` are fixed in `tests/chaos/suites.rs`:
+
+| Suite | Nodes | Backend | Faults | Seeds |
+| --- | --- | --- | --- | --- |
+| `memory_three` | 3 | memory | partitions, loss, delay, reorder, duplicates, crashes | 1000..1040 |
+| `memory_five` | 5 | memory | same | 2000..2030 |
+| `memory_compaction` | 3 | memory | same, plus snapshots | 3000..3030 |
+| `memory_membership` | 3 | memory | same, plus joins and leaves | 4000..4030 |
+| `memory_everything` | 5 | memory | all of the above | 5000..5025 |
+| `disk_three` | 3 | disk | crashes reopen the files | 6000..6024 |
+| `disk_everything` | 3 | disk | all of the above | 7000..7024 |
+| `bedrock_three` | 3 | Bedrock | crashes reopen the journal | 8000..8012 |
+| `bedrock_everything` | 3 | Bedrock | all of the above | 9000..9012 |
+
+The Bedrock suites need `--features bedrock`. The whole set takes about 15 seconds in a debug build. For a longer run over fresh seeds (200 five-node memory runs and 60 each on disk and Bedrock, 4000 ticks apiece), use a release build:
+
+```text
+cargo test --release --features bedrock --test chaos -- --ignored --nocapture
+```
+
 ## Running over TCP
 
 The same Raft messages run over real sockets. `ballot-node` is one cluster
