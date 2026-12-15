@@ -55,7 +55,10 @@ fn execute(client: &mut TcpClient, command: &ClientCommand) -> u8 {
         ClientCommand::LocalGet { node, key } => {
             client.local_get(*node, key.as_bytes()).map(Reply::Value)
         }
-        ClientCommand::Shell => return EXIT_USAGE,
+        ClientCommand::Shell => {
+            eprintln!("ballot-client: shell cannot be started from inside the shell");
+            return EXIT_USAGE;
+        }
     };
     match outcome {
         Ok(Reply::Ok) => {

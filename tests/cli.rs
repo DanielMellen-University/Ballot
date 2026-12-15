@@ -215,3 +215,56 @@ fn client_exit_codes_follow_the_result_of_each_command() {
     let out = cluster.client(&["get", "greeting"]);
     assert_eq!(code(&out), 3);
 }
+
+impl Cluster {
+    /// Runs `shell` with `input` on standard input.
+    fn shell(&self, input: &str) -> Output {
+        let mut child = Command::new(CLIENT)
+            .args(["--nodes", &self.nodes_arg, "--timeout-secs", "20", "shell"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start shell");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().expect("shell finished")
+    }
+}
+
+#[test]
+fn the_shell_runs_commands_from_standard_input() {
+    let cluster = Cluster::start("cli-shell");
+    cluster.client_ok(&["put", "warmup", "1"]);
+    let out = cluster.shell(
+        "put greeting \"hello there\"\nget greeting\nget missing\n# a comment\n\nput greeting again\nget greeting\n",
+    );
+    assert_eq!(code(&out), 0);
+    assert_eq!(text(&out.stdout), "OK\nhello there\nOK\nagain\n");
+    assert_eq!(text(&out.stderr), "(nil)\n");
+    assert!(!text(&out.stdout).contains("ballot>"));
+}
+
+#[test]
+fn the_shell_reports_bad_lines_and_keeps_going() {
+    let cluster = Cluster::start("cli-shell-bad");
+    cluster.client_ok(&["put", "warmup", "1"]);
+    let out = cluster.shell("frob x\nput k\nget \"open\nshell\nput k v\nget k\nquit\nget k\n");
+    assert_eq!(code(&out), 0);
+    let err = text(&out.stderr);
+    assert!(err.contains("unknown command \"frob\""), "{err}");
+    assert!(
+        err.contains("put is put KEY VALUE, got 1 argument"),
+        "{err}"
+    );
+    assert!(err.contains("a quote is not closed"), "{err}");
+    assert!(
+        err.contains("shell cannot be started from inside the shell"),
+        "{err}"
+    );
+    assert_eq!(text(&out.stdout), "OK\nv\n");
+}
