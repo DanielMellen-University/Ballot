@@ -66,14 +66,22 @@ impl Drop for Scratch {
     }
 }
 
-/// Asks the system for `count` ports nobody is listening on.
+static NEXT_PORT: AtomicU64 = AtomicU64::new(0);
+
+/// Hands out `count` ports nobody is listening on. They come from below the
+/// range the system uses for outgoing connections, since a node dialing a peer
+/// can otherwise take a port another test is about to listen on.
 fn free_ports(count: usize) -> Vec<u16> {
-    let held: Vec<TcpListener> = (0..count)
-        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    held.iter()
-        .map(|l| l.local_addr().unwrap().port())
-        .collect()
+    let start = 20_000 + (u64::from(std::process::id()) * 97) % 8_000;
+    let mut ports = Vec::new();
+    while ports.len() < count {
+        let port = start + NEXT_PORT.fetch_add(1, Ordering::Relaxed) % 8_000;
+        let port = u16::try_from(port).unwrap();
+        if TcpListener::bind(("0.0.0.0", port)).is_ok() {
+            ports.push(port);
+        }
+    }
+    ports
 }
 
 /// A node's latest role line: its role and the leader it names.
@@ -118,6 +126,23 @@ impl Proc {
         }
     }
 
+    /// Waits for the line a node prints once it listens. False if the node
+    /// exited first.
+    fn listens(&mut self) -> bool {
+        loop {
+            match self.lines.recv_timeout(PATIENCE) {
+                Ok(line) => {
+                    let listening = line.starts_with("listening ");
+                    self.log.push(line);
+                    if listening {
+                        return true;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+
     /// The latest role line: role, and the leader it names.
     fn view(&mut self) -> Option<View> {
         while let Ok(line) = self.lines.try_recv() {
@@ -156,7 +181,18 @@ struct Layout {
 
 impl Layout {
     /// Starts one node per entry of `sides`, node `i + 1` on `sides[i]`.
+    /// On a shared machine something else can take a chosen port, so a node
+    /// that cannot listen sends the whole layout back for new ports.
     fn start(name: &str, sides: &[Side]) -> Layout {
+        for _ in 0..5 {
+            if let Some(layout) = Layout::try_start(name, sides) {
+                return layout;
+            }
+        }
+        panic!("some node could not listen in five tries");
+    }
+
+    fn try_start(name: &str, sides: &[Side]) -> Option<Layout> {
         let dir = Scratch::new(name);
         let ports = free_ports(sides.len());
         let nodes: Vec<(Side, SocketAddr)> = sides
@@ -171,15 +207,18 @@ impl Layout {
             .collect();
         let conf = dir.0.join("cluster.conf");
         fs::write(&conf, text).unwrap();
-        let procs = (1..=sides.len() as u64)
-            .map(|id| Some(Proc::spawn(id, &dir, &conf)))
+        let mut procs: Vec<Proc> = (1..=sides.len() as u64)
+            .map(|id| Proc::spawn(id, &dir, &conf))
             .collect();
-        Layout {
+        if !procs.iter_mut().all(Proc::listens) {
+            return None;
+        }
+        Some(Layout {
             dir,
             conf,
             nodes,
-            procs,
-        }
+            procs: procs.into_iter().map(Some).collect(),
+        })
     }
 
     fn ids_on(&self, side: Side) -> Vec<u64> {
@@ -229,7 +268,16 @@ impl Layout {
             }
             thread::sleep(Duration::from_millis(25));
         }
-        panic!("no leader after {PATIENCE:?}");
+        let logs: Vec<String> = self
+            .procs
+            .iter_mut()
+            .flatten()
+            .map(|p| {
+                p.view();
+                format!("n{}: {:?}", p.id, p.log)
+            })
+            .collect();
+        panic!("no leader after {PATIENCE:?}\n{}", logs.join("\n"));
     }
 
     /// Waits for node `id`'s own state to hold `want` at `key`.
@@ -358,4 +406,41 @@ fn losing_the_machine_with_the_majority_stops_writes_until_it_returns() {
     for id in layout.alive() {
         layout.wait_for_value(id, "later", Some("ok"));
     }
+}
+
+#[test]
+fn five_nodes_survive_losing_the_smaller_machine() {
+    // Three on side A, two on side B: B can go away entirely.
+    let mut layout = Layout::start("five", &[Side::A, Side::A, Side::A, Side::B, Side::B]);
+    layout.wait_for_leader();
+    let mut client = layout.client_on(Side::B);
+    client.put(b"x", b"1").unwrap();
+    for id in layout.alive() {
+        layout.wait_for_value(id, "x", Some("1"));
+    }
+
+    for id in layout.ids_on(Side::B) {
+        layout.kill(id);
+    }
+    layout.wait_for_leader();
+    let mut survivor = layout.client_on(Side::A);
+    assert_eq!(survivor.get(b"x").unwrap(), Some(b"1".to_vec()));
+    survivor.put(b"y", b"2").unwrap();
+    for id in layout.ids_on(Side::A) {
+        layout.wait_for_value(id, "y", Some("2"));
+    }
+}
+
+#[test]
+fn a_node_that_was_killed_catches_up_when_it_returns() {
+    let mut layout = Layout::start("catch-up", &[Side::A, Side::A, Side::B]);
+    layout.wait_for_leader();
+    layout.kill(3);
+    let mut client = layout.client_on(Side::A);
+    for n in 0..20 {
+        client.put(format!("k{n}").as_bytes(), b"v").unwrap();
+    }
+    layout.restart(3);
+    layout.wait_for_value(3, "k19", Some("v"));
+    layout.wait_for_value(3, "k0", Some("v"));
 }
