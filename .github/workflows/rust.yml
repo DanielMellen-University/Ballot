@@ -21,3 +21,7 @@ jobs:
         run: cargo +stable clippy --all-targets -- -D warnings
       - name: Test
         run: cargo +stable test
+      - name: Lint with the Bedrock backend
+        run: cargo +stable clippy --all-targets --features bedrock -- -D warnings
+      - name: Test with the Bedrock backend
+        run: cargo +stable test --features bedrock
