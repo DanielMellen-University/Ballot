@@ -278,6 +278,7 @@ commands:
   local-get NODE KEY read KEY from one node's own copy, which may lag
   shell              read commands from standard input, one per line
 
+A key or value that starts with a dash goes after `--`.
 KEY and VALUE are text. A value with spaces goes in quotes.
 
 exit codes:
@@ -372,9 +373,15 @@ impl ClientArgs {
             return Err("give --nodes or --cluster, not both".into());
         }
         let mut args = args.into_iter();
+        let mut literal = false;
         while let Some(arg) = args.next() {
             let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
+            if literal {
+                rest.push(arg);
+                continue;
+            }
             match arg.as_str() {
+                "--" => literal = true,
                 "--nodes" => {
                     nodes = Some(
                         parse_peers(&value("--nodes")?)?
@@ -601,6 +608,27 @@ mod tests {
         assert_eq!(parsed.nodes.len(), 2);
         assert_eq!(parsed.nodes[1].1.to_string(), "10.0.0.2:7002");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_double_dash_ends_the_options() {
+        let nodes = "--nodes 1=127.0.0.1:7001";
+        let parsed = client(&format!("{nodes} get -- --help")).unwrap();
+        assert_eq!(
+            parsed.command,
+            ClientCommand::Get {
+                key: "--help".into()
+            }
+        );
+        let parsed = client(&format!("{nodes} put -- -- -V")).unwrap();
+        assert_eq!(
+            parsed.command,
+            ClientCommand::Put {
+                key: "--".into(),
+                value: "-V".into()
+            }
+        );
+        assert!(client(&format!("{nodes} -- --wat get k")).is_err());
     }
 
     #[test]

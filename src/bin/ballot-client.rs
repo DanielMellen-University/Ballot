@@ -20,11 +20,12 @@ const EXIT_USAGE: u8 = 2;
 
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    if raw.iter().any(|a| a == "--help" || a == "-h") {
+    let options = &raw[..raw.iter().position(|a| a == "--").unwrap_or(raw.len())];
+    if options.iter().any(|a| a == "--help" || a == "-h") {
         println!("{CLIENT_HELP}");
         return ExitCode::SUCCESS;
     }
-    if raw.iter().any(|a| a == "--version" || a == "-V") {
+    if options.iter().any(|a| a == "--version" || a == "-V") {
         println!("ballot-client {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
