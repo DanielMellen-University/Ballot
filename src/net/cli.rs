@@ -67,6 +67,31 @@ pub fn parse_peers(text: &str) -> Result<BTreeMap<NodeId, SocketAddr>, String> {
     Ok(peers)
 }
 
+/// Parses a cluster file: one `ID=HOST:PORT` per line, with blank lines and
+/// `#` comments ignored. Every machine reads the same file, so it holds the
+/// address each node can be reached at, not the address it binds to.
+pub fn parse_cluster(text: &str) -> Result<BTreeMap<NodeId, SocketAddr>, String> {
+    let mut peers = BTreeMap::new();
+    for (number, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (id, addr) = line
+            .split_once('=')
+            .ok_or_else(|| format!("line {}: expected ID=ADDRESS, got {line:?}", number + 1))?;
+        let id = parse_id(id.trim()).map_err(|err| format!("line {}: {err}", number + 1))?;
+        let addr = parse_addr(addr.trim()).map_err(|err| format!("line {}: {err}", number + 1))?;
+        if peers.insert(id, addr).is_some() {
+            return Err(format!("line {}: {id} is listed twice", number + 1));
+        }
+    }
+    if peers.is_empty() {
+        return Err("the cluster file lists no nodes".into());
+    }
+    Ok(peers)
+}
+
 fn parse_id(text: &str) -> Result<NodeId, String> {
     match text.parse::<u64>() {
         Ok(0) | Err(_) => Err(format!("node ids are numbers from 1, got {text:?}")),
@@ -225,6 +250,35 @@ mod tests {
 
     fn args(text: &str) -> Vec<String> {
         text.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn a_cluster_file_lists_one_node_per_line() {
+        let text = "# demo\n1=10.0.0.1:7001\n\n2 = 10.0.0.1:7002  # second\n3=10.0.0.2:7003\n";
+        let peers = parse_cluster(text).unwrap();
+        assert_eq!(peers.len(), 3);
+        assert_eq!(peers[&NodeId::new(2)].to_string(), "10.0.0.1:7002");
+        assert_eq!(peers[&NodeId::new(3)].ip().to_string(), "10.0.0.2");
+    }
+
+    #[test]
+    fn a_bad_cluster_file_names_the_line() {
+        assert!(parse_cluster("").unwrap_err().contains("no nodes"));
+        assert!(
+            parse_cluster("1=10.0.0.1:7001\nnonsense")
+                .unwrap_err()
+                .starts_with("line 2")
+        );
+        assert!(
+            parse_cluster("0=10.0.0.1:7001")
+                .unwrap_err()
+                .starts_with("line 1")
+        );
+        assert!(
+            parse_cluster("1=10.0.0.1:7001\n1=10.0.0.2:7001")
+                .unwrap_err()
+                .contains("twice")
+        );
     }
 
     #[test]
