@@ -181,7 +181,7 @@ target/release/ballot-node --storage bedrock --id 1 --cluster cluster.conf --dat
 
 The feature pulls Bedrock 1.0.0 as a Git dependency pinned to its `v1.0.0` tag. Each log entry goes into Bedrock as an opaque payload that carries Ballot's own entry encoding, so membership changes and client sessions in the log need nothing from Bedrock. Snapshots keep their member list. Bedrock holds the log in memory and has no file lock, so one process should own a data directory at a time.
 
-The election, replication, membership, snapshot, read-index and key-value tests have copies that run on Bedrock-backed nodes (`tests/bedrock_*.rs`), `tests/storage.rs` runs the storage suite on it, and `tests/bedrock_recovery.rs` covers torn, damaged and failed writes. CI runs them with `--features bedrock`.
+The election, replication, membership, snapshot, read-index and key-value tests have copies that run on Bedrock-backed nodes (`tests/bedrock_*.rs`), `tests/storage.rs` runs the storage suite on it, and `tests/bedrock_recovery.rs` covers torn, damaged and failed writes. Run them with `cargo test --features bedrock`.
 
 `tests/disk.rs` checks reopening, torn and damaged files, and a crash
 between saving a snapshot and trimming the log. `tests/restart.rs` crashes

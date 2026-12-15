@@ -15,6 +15,6 @@ Items are ranked from highest priority. Agents claim the lowest-numbered open it
 11. **Membership changes (done).** Add or remove one node at a time while the cluster runs. Done when nodes are added and removed with never two leaders in one term.
 12. **Real TCP transport (done).** Same messages over TCP sockets. Done when three processes on one machine elect a leader and replicate a write.
 13. **Two-machine demo.** Nodes on Ghost and battlestation. Done when a write on one machine is read on the other, and killing one node keeps a majority serving.
-14. **Bedrock storage backend.** Implements the storage trait with Bedrock. Done when election and replication tests pass on Bedrock storage.
+14. **Bedrock storage backend (done, #15).** Implements the storage trait with Bedrock. Done when election and replication tests pass on Bedrock storage.
 15. **Chaos tests and safety checks.** Many seeds with partitions and restarts, checking Raft's safety rules. Done when every recorded seed keeps at most one leader per term and identical committed logs.
 16. **CLI client and docs.** Command-line client, README, demo steps. Done when a new reader can run the simulation and the two-machine demo from the README.
