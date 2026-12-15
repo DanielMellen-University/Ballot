@@ -13,5 +13,7 @@ mod common;
 mod plan;
 mod rng;
 mod run;
+mod seeds;
+mod suites;
 mod view;
 mod world;
