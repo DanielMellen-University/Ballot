@@ -48,3 +48,16 @@ fn memory_compaction() {
     );
     assert!(totals.stats.snapshots_installed > 5);
 }
+
+pub const MEMORY_MEMBERSHIP: Suite = Suite {
+    name: "memory_membership",
+    seeds: 4000..4030,
+    config: || Config::new(3, 2000).with_membership(),
+};
+
+#[test]
+fn memory_membership() {
+    let totals = run_suite::<Memory>(&MEMORY_MEMBERSHIP);
+    assert!(totals.stats.joins > 20, "{}", totals.stats.joins);
+    assert!(totals.stats.leaves > 5, "{}", totals.stats.leaves);
+}
