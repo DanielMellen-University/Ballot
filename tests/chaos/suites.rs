@@ -2,7 +2,7 @@
 //! of what has been run: change a range and the test still replays the same
 //! seeds the next time.
 
-use crate::backend::Memory;
+use crate::backend::{Disk, Memory};
 use crate::plan::Config;
 use crate::seeds::{Suite, run_suite};
 
@@ -72,4 +72,28 @@ pub const MEMORY_EVERYTHING: Suite = Suite {
 fn memory_everything() {
     let totals = run_suite::<Memory>(&MEMORY_EVERYTHING);
     assert!(totals.stats.joins > 10 && totals.stats.compactions > 100);
+}
+
+pub const DISK_THREE: Suite = Suite {
+    name: "disk_three",
+    seeds: 6000..6024,
+    config: || Config::new(3, 1200),
+};
+
+#[test]
+fn disk_three() {
+    let totals = run_suite::<Disk>(&DISK_THREE);
+    assert!(totals.stats.restarts > 20, "{}", totals.stats.restarts);
+}
+
+pub const DISK_EVERYTHING: Suite = Suite {
+    name: "disk_everything",
+    seeds: 7000..7024,
+    config: || Config::new(3, 1500).with_membership().with_compaction(),
+};
+
+#[test]
+fn disk_everything() {
+    let totals = run_suite::<Disk>(&DISK_EVERYTHING);
+    assert!(totals.stats.restarts > 10 && totals.stats.compactions > 20);
 }
