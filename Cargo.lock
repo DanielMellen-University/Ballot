@@ -5,3 +5,11 @@ version = 4
 [[package]]
 name = "ballot"
 version = "0.1.0"
+dependencies = [
+ "bedrock",
+]
+
+[[package]]
+name = "bedrock"
+version = "1.0.0"
+source = "git+https://github.com/DanielMellen-University/Bedrock?tag=v1.0.0#074db531d47f28e0835cffd73aac654a556ab2ca"

@@ -6,3 +6,8 @@ description = "A distributed key-value store in Rust that uses the Raft consensu
 license = "MIT"
 
 [dependencies]
+bedrock = { git = "https://github.com/DanielMellen-University/Bedrock", tag = "v1.0.0", optional = true }
+
+[features]
+# Stores a node's term, vote, log and snapshots in Bedrock's raft log.
+bedrock = ["dep:bedrock"]
