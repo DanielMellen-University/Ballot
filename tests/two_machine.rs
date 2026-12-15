@@ -147,8 +147,8 @@ impl Drop for Proc {
 
 /// A cluster split across the two sides.
 struct Layout {
-    /// Held so the data directories live as long as the nodes.
-    _dir: Scratch,
+    dir: Scratch,
+    conf: PathBuf,
     /// Where node `i + 1` lives and the address it advertises.
     nodes: Vec<(Side, SocketAddr)>,
     procs: Vec<Option<Proc>>,
@@ -175,7 +175,8 @@ impl Layout {
             .map(|id| Some(Proc::spawn(id, &dir, &conf)))
             .collect();
         Layout {
-            _dir: dir,
+            dir,
+            conf,
             nodes,
             procs,
         }
@@ -253,6 +254,12 @@ impl Layout {
         slot.take().expect("node is running").kill();
     }
 
+    /// Starts a killed node again on the same data directory.
+    fn restart(&mut self, id: u64) {
+        assert!(self.procs[id as usize - 1].is_none(), "n{id} is running");
+        self.procs[id as usize - 1] = Some(Proc::spawn(id, &self.dir, &self.conf));
+    }
+
     fn alive(&self) -> Vec<u64> {
         (1..)
             .zip(&self.procs)
@@ -312,5 +319,43 @@ fn killing_any_one_node_keeps_a_majority_serving() {
         for id in layout.alive() {
             layout.wait_for_value(id, "after", Some("2"));
         }
+    }
+}
+
+#[test]
+fn losing_the_machine_with_the_majority_stops_writes_until_it_returns() {
+    let mut layout = Layout::start("lose-majority", &[Side::A, Side::A, Side::B]);
+    layout.wait_for_leader();
+    let mut client = layout.client_on(Side::B);
+    client.put(b"kept", b"safe").unwrap();
+    for id in layout.alive() {
+        layout.wait_for_value(id, "kept", Some("safe"));
+    }
+
+    // Side A holds two of three nodes. Without them nothing can commit, and
+    // the node left on side B must not pretend otherwise.
+    for id in layout.ids_on(Side::A) {
+        layout.kill(id);
+    }
+    let mut stalled = layout
+        .client_on(Side::B)
+        .with_deadline(Duration::from_secs(3));
+    assert!(stalled.put(b"stalled", b"no").is_err());
+    let lone = layout.client_on(Side::B);
+    assert_eq!(
+        lone.local_get(NodeId::new(3), b"kept").unwrap(),
+        Some(b"safe".to_vec()),
+        "a local read still answers from what the node already applied"
+    );
+
+    for id in layout.ids_on(Side::A) {
+        layout.restart(id);
+    }
+    layout.wait_for_leader();
+    let mut again = layout.client_on(Side::A);
+    assert_eq!(again.get(b"kept").unwrap(), Some(b"safe".to_vec()));
+    again.put(b"later", b"ok").unwrap();
+    for id in layout.alive() {
+        layout.wait_for_value(id, "later", Some("ok"));
     }
 }
