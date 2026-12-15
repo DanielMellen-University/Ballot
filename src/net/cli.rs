@@ -218,6 +218,39 @@ impl NodeArgs {
     }
 }
 
+/// The help text for `ballot-client`, printed by `--help` and `-h`.
+pub const CLIENT_HELP: &str = "\
+ballot-client: read and write a Ballot cluster over TCP
+
+usage:
+  ballot-client (--nodes LIST | --cluster FILE) [OPTIONS] COMMAND
+
+nodes:
+  --nodes LIST       every node, as 1=HOST:PORT,2=HOST:PORT,...
+  --cluster FILE     the same list in a file, one ID=HOST:PORT per line
+
+options:
+  --client-id N      client id for retry deduplication (default: new each run)
+  --timeout-secs N   give up on a request after N seconds (default 15)
+  -h, --help         print this help
+
+commands:
+  put KEY VALUE      store VALUE under KEY
+  get KEY            read KEY through the leader
+  del KEY            remove KEY
+  local-get NODE KEY read KEY from one node's own copy, which may lag
+
+KEY and VALUE are text. A value with spaces goes in quotes.
+
+exit codes:
+  0  done
+  1  no node answered in time, or a node sent a bad reply
+  2  the command line is wrong
+  3  the key does not exist (get and local-get print (nil))
+
+The client starts with the first node and follows the leader when a node
+points it there. A request that times out may still commit later.";
+
 /// The usage text for `ballot-client`.
 pub const CLIENT_USAGE: &str = "usage: ballot-client (--nodes 1=HOST:PORT,2=HOST:PORT,... | --cluster FILE) \
 [--client-id N] [--timeout-secs 15] (put KEY VALUE | get KEY | del KEY | local-get NODE KEY)";

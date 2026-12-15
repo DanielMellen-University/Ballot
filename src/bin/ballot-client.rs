@@ -9,13 +9,18 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ballot::log::ClientId;
-use ballot::net::cli::{CLIENT_USAGE, ClientArgs, ClientCommand};
+use ballot::net::cli::{CLIENT_HELP, CLIENT_USAGE, ClientArgs, ClientCommand};
 use ballot::net::client::{ClientError, TcpClient};
 
 const EXIT_MISSING: u8 = 3;
 
 fn main() -> ExitCode {
-    let args = match ClientArgs::parse(std::env::args().skip(1)) {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{CLIENT_HELP}");
+        return ExitCode::SUCCESS;
+    }
+    let args = match ClientArgs::parse(raw) {
         Ok(args) => args,
         Err(err) => {
             eprintln!("ballot-client: {err}");
