@@ -611,6 +611,19 @@ mod tests {
     }
 
     #[test]
+    fn shell_parses_and_takes_no_arguments() {
+        let nodes = "--nodes 1=127.0.0.1:7001";
+        assert_eq!(
+            client(&format!("{nodes} shell")).unwrap().command,
+            ClientCommand::Shell
+        );
+        let err = client(&format!("{nodes} shell now")).unwrap_err();
+        assert!(err.contains("shell is shell, got 1 argument"), "{err}");
+        assert!(CLIENT_HELP.contains("shell"));
+        assert!(CLIENT_USAGE.contains("shell"));
+    }
+
+    #[test]
     fn a_double_dash_ends_the_options() {
         let nodes = "--nodes 1=127.0.0.1:7001";
         let parsed = client(&format!("{nodes} get -- --help")).unwrap();
