@@ -1,0 +1,263 @@
+//! The two-machine layout on one machine.
+//!
+//! Real machines cannot be used here, so each "machine" is a loopback
+//! address: side A is 127.0.0.1 and side B is 127.0.0.2. Nodes are started
+//! exactly as the demo script starts them, from one cluster file shared by all
+//! of them with no `--listen`, so each binds every interface at its own port.
+//! The tests write through one side and read from the other, then kill nodes.
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::net::{SocketAddr, TcpListener};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ballot::log::ClientId;
+use ballot::net::client::TcpClient;
+use ballot::types::NodeId;
+
+const NODE: &str = env!("CARGO_BIN_EXE_ballot-node");
+
+/// How long any one wait may take. Generous, so a slow CI machine does not
+/// fail a test that is only slow.
+const PATIENCE: Duration = Duration::from_secs(45);
+
+/// One of the two machines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    A,
+    B,
+}
+
+impl Side {
+    fn ip(self) -> &'static str {
+        match self {
+            Side::A => "127.0.0.1",
+            Side::B => "127.0.0.2",
+        }
+    }
+}
+
+/// A scratch directory that goes away with the test.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("ballot-{name}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Asks the system for `count` ports nobody is listening on.
+fn free_ports(count: usize) -> Vec<u16> {
+    let held: Vec<TcpListener> = (0..count)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    held.iter()
+        .map(|l| l.local_addr().unwrap().port())
+        .collect()
+}
+
+/// A node's latest role line: its role and the leader it names.
+type View = (String, Option<u64>);
+
+/// One running ballot-node and what it has printed.
+struct Proc {
+    id: u64,
+    child: Child,
+    lines: Receiver<String>,
+    log: Vec<String>,
+}
+
+impl Proc {
+    fn spawn(id: u64, dir: &Scratch, conf: &PathBuf) -> Proc {
+        let mut child = Command::new(NODE)
+            .args(["--id", &id.to_string()])
+            .arg("--data-dir")
+            .arg(dir.0.join(format!("n{id}")))
+            .arg("--cluster")
+            .arg(conf)
+            .args(["--buffered", "--tick-ms", "20"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("start ballot-node");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (tx, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        Proc {
+            id,
+            child,
+            lines,
+            log: Vec::new(),
+        }
+    }
+
+    /// The latest role line: role, and the leader it names.
+    fn view(&mut self) -> Option<View> {
+        while let Ok(line) = self.lines.try_recv() {
+            self.log.push(line);
+        }
+        let line = self.log.iter().rev().find(|l| l.starts_with("role "))?;
+        let words: Vec<&str> = line.split_whitespace().collect();
+        // role <role> term <t> leader <id|none>
+        let leader = words
+            .get(5)
+            .and_then(|w| w.strip_prefix('n'))
+            .and_then(|n| n.parse().ok());
+        Some((words[1].to_string(), leader))
+    }
+
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// A cluster split across the two sides.
+struct Layout {
+    /// Held so the data directories live as long as the nodes.
+    _dir: Scratch,
+    /// Where node `i + 1` lives and the address it advertises.
+    nodes: Vec<(Side, SocketAddr)>,
+    procs: Vec<Option<Proc>>,
+}
+
+impl Layout {
+    /// Starts one node per entry of `sides`, node `i + 1` on `sides[i]`.
+    fn start(name: &str, sides: &[Side]) -> Layout {
+        let dir = Scratch::new(name);
+        let ports = free_ports(sides.len());
+        let nodes: Vec<(Side, SocketAddr)> = sides
+            .iter()
+            .zip(&ports)
+            .map(|(side, port)| (*side, format!("{}:{port}", side.ip()).parse().unwrap()))
+            .collect();
+        let text: String = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, (_, addr))| format!("{}={addr}\n", i + 1))
+            .collect();
+        let conf = dir.0.join("cluster.conf");
+        fs::write(&conf, text).unwrap();
+        let procs = (1..=sides.len() as u64)
+            .map(|id| Some(Proc::spawn(id, &dir, &conf)))
+            .collect();
+        Layout {
+            _dir: dir,
+            nodes,
+            procs,
+        }
+    }
+
+    fn ids_on(&self, side: Side) -> Vec<u64> {
+        (1..)
+            .zip(&self.nodes)
+            .filter(|(_, (s, _))| *s == side)
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// A client run from `side`: its own nodes come first, so it asks them
+    /// first and is sent on to the leader when the leader is on the other side.
+    fn client_on(&self, side: Side) -> TcpClient {
+        let mut nodes: Vec<(bool, NodeId, SocketAddr)> = (1..)
+            .zip(&self.nodes)
+            .map(|(id, (s, addr))| (*s != side, NodeId::new(id), *addr))
+            .collect();
+        nodes.sort();
+        let nodes = nodes.into_iter().map(|(_, id, addr)| (id, addr)).collect();
+        TcpClient::new(ClientId::new(77), nodes).with_deadline(PATIENCE)
+    }
+
+    /// Waits until exactly one live node says it leads and every live node
+    /// names it. Returns its id.
+    fn wait_for_leader(&mut self) -> u64 {
+        let deadline = Instant::now() + PATIENCE;
+        while Instant::now() < deadline {
+            let views: Vec<(u64, Option<View>)> = self
+                .procs
+                .iter_mut()
+                .flatten()
+                .map(|p| (p.id, p.view()))
+                .collect();
+            let leaders: Vec<u64> = views
+                .iter()
+                .filter(|(_, view)| matches!(view, Some((role, _)) if role == "leader"))
+                .map(|(id, _)| *id)
+                .collect();
+            if let [leader] = leaders[..]
+                && views
+                    .iter()
+                    .all(|(_, view)| matches!(view, Some((_, Some(l))) if *l == leader))
+            {
+                return leader;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        panic!("no leader after {PATIENCE:?}");
+    }
+
+    /// Waits for node `id`'s own state to hold `want` at `key`.
+    fn wait_for_value(&self, id: u64, key: &str, want: Option<&str>) {
+        let client = self.client_on(self.nodes[id as usize - 1].0);
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            if let Ok(value) = client.local_get(NodeId::new(id), key.as_bytes())
+                && value.as_deref() == want.map(str::as_bytes)
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "n{id} never held {key}={want:?}");
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+#[test]
+fn a_write_on_one_side_is_read_on_the_other() {
+    let mut layout = Layout::start("sides", &[Side::A, Side::A, Side::B]);
+    layout.wait_for_leader();
+    let mut writer = layout.client_on(Side::A);
+    assert_eq!(writer.put(b"greeting", b"hello").unwrap(), None);
+
+    // The node on the other side holds it in its own state, and a client run
+    // from that side reads it through the leader.
+    layout.wait_for_value(3, "greeting", Some("hello"));
+    let mut reader = layout.client_on(Side::B);
+    assert_eq!(reader.get(b"greeting").unwrap(), Some(b"hello".to_vec()));
+
+    // And the other way round.
+    assert_eq!(reader.put(b"reply", b"hi").unwrap(), None);
+    for id in layout.ids_on(Side::A) {
+        layout.wait_for_value(id, "reply", Some("hi"));
+    }
+}
