@@ -11,7 +11,7 @@ use ballot::{
     types::{LogIndex, NodeId, Term},
 };
 
-use crate::view::NodeView;
+use crate::view::{NodeView, Slot};
 
 /// A broken safety rule, with enough detail to find the cause.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +42,8 @@ pub struct Checker {
     /// differ from it. The digest is unknown for entries only seen as the
     /// last entry of a snapshot.
     committed: BTreeMap<LogIndex, Committed>,
+    /// The log each node had when last seen leading, and its term.
+    leader_logs: BTreeMap<NodeId, (Term, Vec<Slot>)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -61,6 +63,7 @@ impl Checker {
             log_shape(v)?;
         }
         log_matching(views)?;
+        self.leader_append_only(views)?;
         self.leader_completeness(views)?;
         self.state_machine_safety(views)?;
         self.term_monotonicity(views)?;
@@ -71,6 +74,48 @@ impl Checker {
     /// The leader seen for each term so far.
     pub fn leaders(&self) -> &BTreeMap<Term, NodeId> {
         &self.leaders
+    }
+
+    /// A leader never overwrites or deletes entries in its own log, only
+    /// appends. A snapshot may fold the front away.
+    fn leader_append_only(&mut self, views: &[NodeView]) -> Result<(), Violation> {
+        for v in views {
+            if v.role != Role::Leader {
+                self.leader_logs.remove(&v.id);
+                continue;
+            }
+            if let Some((term, before)) = self.leader_logs.get(&v.id)
+                && *term == v.term
+            {
+                if let Some(last) = before.last()
+                    && v.last_index() < last.index
+                {
+                    return violation(
+                        "leader append-only",
+                        format!(
+                            "{} shortened its log from {} to {} in term {}",
+                            v.id,
+                            last.index,
+                            v.last_index(),
+                            v.term
+                        ),
+                    );
+                }
+                for old in before.iter().filter(|s| s.index > v.snapshot_index) {
+                    if v.slot(old.index) != Some(old) {
+                        return violation(
+                            "leader append-only",
+                            format!(
+                                "{} changed index {} while leading term {}",
+                                v.id, old.index, v.term
+                            ),
+                        );
+                    }
+                }
+            }
+            self.leader_logs.insert(v.id, (v.term, v.log.clone()));
+        }
+        Ok(())
     }
 
     /// Leader completeness: a new leader holds every entry that was
@@ -581,5 +626,48 @@ mod tests {
         c.observe(&[committing(with_log(follower(1, 2), &[(2, 1)]), 1)])
             .unwrap();
         c.observe(&[follower(1, 2), leader(2, 2)]).unwrap();
+    }
+
+    #[test]
+    fn a_leader_that_only_appends_or_compacts_is_fine() {
+        let mut c = Checker::default();
+        c.observe(&[with_log(leader(1, 1), &[(1, 1), (1, 2)])])
+            .unwrap();
+        c.observe(&[with_log(leader(1, 1), &[(1, 1), (1, 2), (1, 3)])])
+            .unwrap();
+        let mut folded = with_log(leader(1, 1), &[(1, 1), (1, 2), (1, 3)]);
+        folded.snapshot_index = ballot::types::LogIndex::new(2);
+        folded.snapshot_term = Term::new(1);
+        folded.log.drain(..2);
+        folded.commit = folded.snapshot_index;
+        c.observe(&[folded]).unwrap();
+    }
+
+    #[test]
+    fn a_leader_that_rewrites_or_truncates_its_log_is_caught() {
+        let mut c = Checker::default();
+        c.observe(&[with_log(leader(1, 1), &[(1, 1), (1, 2)])])
+            .unwrap();
+        let err = c
+            .observe(&[with_log(leader(1, 1), &[(1, 1), (1, 5)])])
+            .unwrap_err();
+        assert_eq!(err.rule, "leader append-only");
+        assert!(err.detail.contains("changed index 2"), "{err}");
+
+        let mut c = Checker::default();
+        c.observe(&[with_log(leader(1, 1), &[(1, 1), (1, 2)])])
+            .unwrap();
+        let err = c.observe(&[with_log(leader(1, 1), &[(1, 1)])]).unwrap_err();
+        assert!(err.detail.contains("shortened"), "{err}");
+    }
+
+    #[test]
+    fn a_follower_may_truncate_and_a_new_term_starts_fresh() {
+        let mut c = Checker::default();
+        c.observe(&[with_log(leader(1, 1), &[(1, 1), (1, 2)])])
+            .unwrap();
+        c.observe(&[with_log(follower(1, 2), &[(1, 1)])]).unwrap();
+        c.observe(&[with_log(leader(1, 3), &[(1, 1), (3, 9)])])
+            .unwrap();
     }
 }
