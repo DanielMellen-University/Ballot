@@ -247,7 +247,8 @@ target/release/ballot-client --nodes $PEERS local-get 2 color
 target/release/ballot-client --nodes $PEERS del color
 ```
 
-Each node keeps its state in `--data-dir` with `DiskStorage`, so stopping a
+Each node keeps its state in `--data-dir` with `DiskStorage` (or Bedrock, with
+`--storage bedrock` on a build made with `--features bedrock`), so stopping a
 node and starting it again with the same arguments picks up where it left
 off. A node prints its role and term as they change, for example `role leader
 term 1 leader n1`.

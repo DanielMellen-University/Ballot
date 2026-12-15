@@ -50,6 +50,10 @@ and its clients.
 
 Change the starting point with `BALLOT_BASE_PORT` if 7000 is taken.
 
+Nodes keep their state in Ballot's own files by default. To use Bedrock's raft
+log instead, build with `cargo build --release --features bedrock` on both
+machines and set `BALLOT_STORAGE=bedrock` in `demo.env`.
+
 ### Firewall
 
 Each machine must accept inbound TCP on the ports of its own nodes from the
