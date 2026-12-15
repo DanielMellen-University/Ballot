@@ -10,6 +10,7 @@ mod backend;
 mod checker;
 #[path = "../common/mod.rs"]
 mod common;
+mod plan;
 mod rng;
 mod view;
 mod world;
