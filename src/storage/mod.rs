@@ -16,6 +16,8 @@ mod error;
 mod memory;
 
 #[cfg(feature = "bedrock")]
+pub use ::bedrock::raftlog::{FileMedium, Medium, MemMedium};
+#[cfg(feature = "bedrock")]
 pub use bedrock::BedrockStorage;
 pub use disk::{DiskStorage, Durability};
 pub use error::StorageError;
