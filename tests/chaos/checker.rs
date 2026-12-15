@@ -59,7 +59,7 @@ struct Committed {
 impl Checker {
     /// Check every rule against the nodes as they are now.
     pub fn observe(&mut self, views: &[NodeView]) -> Result<(), Violation> {
-        for v in views {
+        for v in views.iter().filter(|v| v.full) {
             log_shape(v)?;
         }
         log_matching(views)?;
@@ -69,6 +69,12 @@ impl Checker {
         self.term_monotonicity(views)?;
         self.vote_stability(views)?;
         self.election_safety(views)
+    }
+
+    /// True for a leader of a term not seen before. Leader completeness can
+    /// only be checked on a full view, so the caller reads one for it.
+    pub fn needs_full(&self, v: &NodeView) -> bool {
+        v.role == Role::Leader && !self.leaders.contains_key(&v.term)
     }
 
     /// The leader seen for each term so far.
@@ -82,6 +88,9 @@ impl Checker {
         for v in views {
             if v.role != Role::Leader {
                 self.leader_logs.remove(&v.id);
+                continue;
+            }
+            if !v.full {
                 continue;
             }
             if let Some((term, before)) = self.leader_logs.get(&v.id)
@@ -123,7 +132,7 @@ impl Checker {
     /// node was still below the leader's term are held to this, because
     /// anything newer might have been committed by the leader itself.
     fn leader_completeness(&self, views: &[NodeView]) -> Result<(), Violation> {
-        for v in views.iter().filter(|v| v.role == Role::Leader) {
+        for v in views.iter().filter(|v| v.role == Role::Leader && v.full) {
             if self.leaders.contains_key(&v.term) {
                 continue;
             }
@@ -168,6 +177,9 @@ impl Checker {
         for v in views {
             if v.snapshot_index != LogIndex::ZERO {
                 self.commit(v.id, v.snapshot_index, v.snapshot_term, None, bound)?;
+            }
+            if !v.full {
+                continue;
             }
             for s in v.committed().chain(&v.applied) {
                 self.commit(v.id, s.index, s.term, Some(s.digest), bound)?;
@@ -323,8 +335,8 @@ fn log_shape(v: &NodeView) -> Result<(), Violation> {
 /// Log matching: if two logs hold an entry with the same index and term,
 /// the entries are the same and so is everything before them.
 fn log_matching(views: &[NodeView]) -> Result<(), Violation> {
-    for (n, a) in views.iter().enumerate() {
-        for b in &views[n + 1..] {
+    for (n, a) in views.iter().enumerate().filter(|(_, v)| v.full) {
+        for b in views[n + 1..].iter().filter(|v| v.full) {
             let (Some(first_a), Some(first_b)) = (a.log.first(), b.log.first()) else {
                 continue;
             };
@@ -669,5 +681,24 @@ mod tests {
         c.observe(&[with_log(follower(1, 2), &[(1, 1)])]).unwrap();
         c.observe(&[with_log(leader(1, 3), &[(1, 1), (3, 9)])])
             .unwrap();
+    }
+
+    #[test]
+    fn light_views_skip_the_log_rules_but_still_check_terms_and_leaders() {
+        let mut c = Checker::default();
+        let light = |n: u64, term: u64| {
+            let mut v = leader(n, term);
+            v.full = false;
+            v
+        };
+        assert!(c.needs_full(&light(1, 1)));
+        c.observe(&[light(1, 1)]).unwrap();
+        assert!(!c.needs_full(&light(1, 1)));
+        assert!(c.needs_full(&light(2, 2)));
+        let err = c.observe(&[light(1, 1), light(2, 1)]).unwrap_err();
+        assert_eq!(err.rule, "election safety");
+        let mut back = follower(1, 0);
+        back.full = false;
+        assert_eq!(c.observe(&[back]).unwrap_err().rule, "term monotonicity");
     }
 }

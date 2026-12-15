@@ -19,6 +19,11 @@ use crate::view::NodeView;
 /// The most recent fault lines a failure report shows.
 const TRACE_LEN: usize = 60;
 
+/// Reading every log costs time proportional to its length, so a tick does
+/// it only this often, after a fault, or when a new leader needs checking.
+/// The cheap rules (leaders, terms, votes) run on every tick.
+const FULL_CHECK_EVERY: u64 = 8;
+
 /// Network conditions applied to every message sent from now on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Weather {
@@ -118,6 +123,8 @@ pub struct World<B: Backend> {
     /// Nodes created by a join that the leader has not yet made members.
     wanting: Vec<NodeId>,
     trace: VecDeque<String>,
+    /// Set by a fault, so the next check reads every log.
+    after_fault: bool,
     pub stats: Stats,
 }
 
@@ -134,6 +141,7 @@ impl<B: Backend> World<B> {
             next_write: 0,
             wanting: Vec::new(),
             trace: VecDeque::new(),
+            after_fault: false,
             stats: Stats::default(),
         }
     }
@@ -165,7 +173,13 @@ impl<B: Backend> World<B> {
     }
 
     pub fn check(&mut self) -> Result<(), Failure> {
-        let views = self.views();
+        let mut views = self.capture(false);
+        let due = self.stats.ticks.is_multiple_of(FULL_CHECK_EVERY)
+            || std::mem::take(&mut self.after_fault)
+            || views.iter().any(|v| self.checker.needs_full(v));
+        if due {
+            views = self.capture(true);
+        }
         self.checker.observe(&views).map_err(|v| self.failure(v))
     }
 
@@ -182,10 +196,14 @@ impl<B: Backend> World<B> {
     }
 
     pub fn views(&self) -> Vec<NodeView> {
+        self.capture(true)
+    }
+
+    fn capture(&self, full: bool) -> Vec<NodeView> {
         self.cluster
             .nodes()
             .iter()
-            .map(|n| NodeView::capture(n, !self.cluster.is_down(n.id())))
+            .map(|n| NodeView::capture(n, !self.cluster.is_down(n.id()), full))
             .collect()
     }
 
@@ -206,6 +224,7 @@ impl<B: Backend> World<B> {
     pub fn apply(&mut self, event: Event) {
         if !matches!(event, Event::Write { .. }) {
             self.note(format!("{event:?}"));
+            self.after_fault = true;
         }
         match event {
             Event::Isolate(id) => {

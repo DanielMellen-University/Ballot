@@ -48,6 +48,9 @@ pub struct NodeView {
     pub snapshot_index: LogIndex,
     /// Term of the entry at `snapshot_index`, zero without a snapshot.
     pub snapshot_term: Term,
+    /// Whether `log` and `applied` were read. Reading them costs time
+    /// proportional to the log, so most ticks only read the rest.
+    pub full: bool,
     /// Entries after the snapshot, in index order.
     pub log: Vec<Slot>,
     /// Entries the node has applied after its snapshot, in index order.
@@ -55,7 +58,7 @@ pub struct NodeView {
 }
 
 impl NodeView {
-    pub fn capture<S: Storage>(raft: &Raft<S>, up: bool) -> Self {
+    pub fn capture<S: Storage>(raft: &Raft<S>, up: bool, full: bool) -> Self {
         let snapshot_index = raft.snapshot_index();
         let snapshot_term = if snapshot_index == LogIndex::ZERO {
             Term::ZERO
@@ -71,8 +74,17 @@ impl NodeView {
             commit: raft.commit_index(),
             snapshot_index,
             snapshot_term,
-            log: raft.log().expect("read log").iter().map(Slot::of).collect(),
-            applied: raft.applied().iter().map(Slot::of).collect(),
+            full,
+            log: if full {
+                raft.log().expect("read log").iter().map(Slot::of).collect()
+            } else {
+                Vec::new()
+            },
+            applied: if full {
+                raft.applied().iter().map(Slot::of).collect()
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -136,6 +148,7 @@ pub mod build {
             commit: LogIndex::ZERO,
             snapshot_index: LogIndex::ZERO,
             snapshot_term: Term::ZERO,
+            full: true,
             log: Vec::new(),
             applied: Vec::new(),
         }
@@ -209,13 +222,19 @@ mod tests {
         let views: Vec<NodeView> = cluster
             .nodes()
             .iter()
-            .map(|n| NodeView::capture(n, !cluster.is_down(n.id())))
+            .map(|n| NodeView::capture(n, !cluster.is_down(n.id()), true))
             .collect();
         let lead = views.iter().find(|v| v.id == leader).unwrap();
         assert!(lead.up);
         assert_eq!((lead.role, lead.term), (Role::Leader, term));
         assert!(lead.log.len() >= 2);
         assert_eq!(lead.commit, lead.last_index());
+        let light = NodeView::capture(cluster.node(leader).unwrap(), true, false);
+        assert!(!light.full && light.log.is_empty() && light.applied.is_empty());
+        assert_eq!(
+            (light.role, light.term, light.commit),
+            (lead.role, lead.term, lead.commit)
+        );
         for v in &views {
             assert_eq!(v.applied.len(), v.commit.get() as usize);
             assert_eq!(v.log, lead.log);
