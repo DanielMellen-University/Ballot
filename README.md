@@ -1,21 +1,243 @@
 # Ballot
 
-**Status: in development.**
+Ballot is a distributed key-value store written in Rust. It keeps several copies of the data on different nodes and uses the Raft consensus algorithm to keep them in sync. A write counts only once a majority of nodes has stored it, so the store keeps serving reads and writes when a minority of nodes crash or the network drops, delays or reorders messages.
 
-Ballot is a key-value store written in Rust that runs several copies on different machines and keeps them in sync with the Raft consensus algorithm. A write only counts once a majority of nodes has it, so the store keeps working if one machine dies or the network drops messages. Tests run on a simulated network with a fixed random seed, and nodes also run as separate processes over real TCP.
+It is written in stable Rust with no dependencies by default. An optional feature stores node state in [Bedrock](https://github.com/DanielMellen-University/Bedrock) instead of Ballot's own files.
 
-- [DESIGN.md](DESIGN.md) explains the locked decisions and how Raft works here.
-- [ROADMAP.md](ROADMAP.md) lists the milestones.
-- [BACKLOG.md](BACKLOG.md) is the ranked list of features to build.
+## Features
+
+- **Leader election and log replication.** Nodes elect one leader per term, and the leader copies each write to the other nodes.
+- **Key-value store.** `put`, `get` and `delete`, with client ids and sequence numbers so a retried request is applied once.
+- **Linearizable reads.** Reads go through ReadIndex, so a read never returns a value older than a write that already finished.
+- **Persistence.** Each node saves its term, vote and log before replying, and recovers from its files after a restart.
+- **Snapshots and log compaction.** Nodes fold old log entries into snapshots and send snapshots to followers that fell behind.
+- **Membership changes.** Nodes can be added and removed one at a time while the cluster runs (in the simulator; see [Known limits](#known-limits)).
+- **Real TCP.** Nodes run as separate processes and talk over TCP, on one machine or across machines.
+- **Deterministic simulation.** A seeded simulated network with drops, delay, reordering, duplicates, partitions, crashes and restarts.
+- **Chaos tests.** Many seeds of random faults, checking Raft's safety rules after every tick.
+
+## Requirements
+
+- A stable Rust toolchain (edition 2024).
+- `bash` and the usual system tools for the demo scripts.
+- For the Bedrock feature, network access to fetch Bedrock from GitHub on the first build.
 
 ## Build and test
 
 ```sh
-cargo build
+git clone https://github.com/DanielMellen-University/Ballot.git
+cd Ballot
+cargo build --release
 cargo test
 ```
 
-## Raft roles and terms
+The programs are `target/release/ballot-sim`, `target/release/ballot-node` and `target/release/ballot-client`. Every program prints its options with `--help`.
+
+## Run the simulation
+
+`ballot-sim` runs a cluster on the simulated network in one process and prints what happens: an election, writes and reads, a leader crash and restart, and a network split that heals. Time is counted in ticks. The same options always print the same story.
+
+```sh
+cargo run --release --bin ballot-sim
+```
+
+```text
+ballot simulation: 3 nodes, seed 1, reliable network
+
+== elect a leader
+tick 10: n1 is a follower in term 1
+tick 10: n2 became leader of term 1
+tick 10: n3 is a follower in term 1
+  n1 follower term 1 commit 0 keys 0 | n2 leader term 1 commit 1 keys 0 | n3 follower term 1 commit 0 keys 0
+
+== write three keys and read them back
+tick 11: put greeting hello
+tick 12: put color blue
+tick 13: put count 3
+tick 14: get greeting = hello
+tick 15: get missing = (nil)
+  n1 follower term 1 commit 4 keys 3 | n2 leader term 1 commit 4 keys 3 | n3 follower term 1 commit 4 keys 3
+
+== crash the leader
+tick 15: crashed n2
+tick 27: n1 became leader of term 2
+tick 27: n3 is a follower in term 2
+  n1 leader term 2 commit 5 keys 3 | n2 down | n3 follower term 2 commit 4 keys 3
+tick 28: put after-crash still here
+tick 29: get greeting = hello
+
+== restart n2
+tick 29: restarted n2
+tick 30: n2 stepped down, now a follower in term 2
+  n1 leader term 2 commit 6 keys 4 | n2 follower term 2 commit 6 keys 4 | n3 follower term 2 commit 6 keys 4
+
+== cut one follower off from the rest
+tick 89: n2 is cut off from n1, n3
+tick 90: put during-split written
+tick 105: n2 started an election for term 3
+  n1 leader term 2 commit 7 keys 5 | n2 candidate term 3 commit 6 keys 4 | n3 follower term 2 commit 7 keys 5
+
+== heal the split
+tick 110: all links restored
+tick 111: n1 stepped down, now a follower in term 3
+tick 121: n2 is a follower in term 3
+tick 121: n3 became leader of term 3
+  n1 follower term 3 commit 8 keys 5 | n2 follower term 3 commit 8 keys 5 | n3 leader term 3 commit 8 keys 5
+
+== delete a key
+tick 191: del color (removed blue)
+tick 192: get color = (nil)
+
+== final state
+  n1 follower term 3 commit 9 keys 4 | n2 follower term 3 commit 9 keys 4 | n3 leader term 3 commit 9 keys 4
+all 3 nodes agree on 4 keys: after-crash=still here count=3 during-split=written greeting=hello
+done: 232 ticks, 10 client requests
+```
+
+The cut-off follower starts an election because it stops hearing from the leader, but it cannot win without the others. When the split heals, its newer term makes the old leader step down and a new election follows.
+
+Options:
+
+| Option | Meaning |
+| --- | --- |
+| `--nodes N` | Nodes in the cluster, 3 to 9 (default 3) |
+| `--seed N` | Seed for elections and the network (default 1) |
+| `--lossy` | Drop, delay, duplicate and reorder some messages |
+| `--no-crash` | Skip crashing and restarting the leader |
+| `--no-partition` | Skip the network split |
+
+```sh
+cargo run --release --bin ballot-sim -- --nodes 5 --seed 7 --lossy
+```
+
+While the leader is down and the network is lossy, the other nodes can keep splitting the vote. If no new leader appears within 400 ticks, the simulation brings the crashed leader back early and says so in the output.
+
+## Run three nodes on one machine
+
+Each `ballot-node` is one cluster member. Start three of them in one terminal:
+
+```sh
+PEERS=1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003
+for id in 1 2 3; do
+  target/release/ballot-node --id $id --peers $PEERS --data-dir /tmp/ballot/n$id &
+done
+```
+
+Then use `ballot-client` from another terminal:
+
+```sh
+target/release/ballot-client --nodes $PEERS put greeting hello
+target/release/ballot-client --nodes $PEERS get greeting
+target/release/ballot-client --nodes $PEERS local-get 2 greeting
+target/release/ballot-client --nodes $PEERS del greeting
+```
+
+`put` and `del` print `OK`. `get` prints the value, or `(nil)` and exit code 3 when the key does not exist. `local-get N KEY` reads node N's own copy, which can trail the leader for a moment.
+
+Stop one node and the other two keep working, since two of three is a majority:
+
+```sh
+kill %1
+target/release/ballot-client --nodes $PEERS put after kill
+target/release/ballot-client --nodes $PEERS get greeting
+```
+
+Stop the rest with `kill` or `pkill ballot-node`. Each node keeps its state in its `--data-dir`, so starting it again with the same arguments picks up where it left off. Delete `/tmp/ballot` to start over.
+
+### Client shell
+
+`shell` reads commands from standard input, one per line, which is handy for typing several commands or piping a script:
+
+```sh
+target/release/ballot-client --nodes $PEERS shell
+```
+
+```text
+ballot> put greeting "hello there"
+OK
+ballot> get greeting
+hello there
+ballot> exit
+```
+
+The prompt appears only when input is a terminal. Quotes keep spaces inside a key or value, and `help` lists the commands.
+
+### Client exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Done |
+| 1 | No node answered in time, or a node sent a bad reply |
+| 2 | The command line is wrong |
+| 3 | The key does not exist (`get` and `local-get`) |
+
+A request that times out may still commit later.
+
+## Two-machine demo
+
+The demo splits one cluster across two machines: two nodes on machine A and one on machine B. It shows that a write made on one machine is read on the other, that killing a node leaves a majority serving, and that a restarted node catches up.
+
+The short version, with the full steps, ports and firewall rules in [docs/two-machine-demo.md](docs/two-machine-demo.md):
+
+1. Build the same commit with `cargo build --release` on both machines.
+2. Set `BALLOT_HOST_A` and `BALLOT_HOST_B` to the two addresses, the same way on both machines.
+3. Run `scripts/two-machine-demo.sh check a` on A and `check b` on B.
+4. Start the nodes with `scripts/two-machine-demo.sh start a` on A and `start b` on B.
+5. Write on A with `scripts/two-machine-demo.sh put greeting hello`, and read on B with `get greeting` and `local-get 3 greeting`.
+6. Kill a node with `scripts/two-machine-demo.sh kill 1`, check that writes still work, then bring it back with `restart 1`.
+7. Stop with `scripts/two-machine-demo.sh stop` on each machine.
+
+Without a second machine, the same steps run on one machine:
+
+```sh
+scripts/two-machine-demo.sh local
+scripts/netns-rehearsal.sh
+```
+
+`local` puts the two sides on 127.0.0.1 and 127.0.0.2. `netns-rehearsal.sh` gives each side its own Linux network namespace joined by a virtual cable. Both end in `PASS` and run as part of `cargo test`. The demo has been run this way, on one machine. It has not yet been run live across two separate machines.
+
+## Bedrock storage
+
+`ballot::storage::BedrockStorage` keeps a node's term, vote, log and snapshots in [Bedrock](https://github.com/DanielMellen-University/Bedrock)'s raft log, one checksummed journal per node. It is behind the `bedrock` feature, so a default build still has no dependencies:
+
+```sh
+cargo test --features bedrock
+cargo build --release --features bedrock
+target/release/ballot-node --storage bedrock --id 1 --peers $PEERS --data-dir /var/lib/ballot/n1
+```
+
+The feature pulls Bedrock 1.0.0 as a Git dependency pinned to its `v1.0.0` tag. Copies of the election, replication, membership, snapshot, read-index and key-value tests run on Bedrock-backed nodes (`tests/bedrock_*.rs`). Bedrock holds the log in memory and has no file lock, so one process should own a data directory at a time.
+
+## Chaos tests
+
+`tests/chaos` runs the Raft nodes through random faults on the simulated network and checks Raft's safety rules after every tick: election safety, log matching, leader completeness, state machine safety, terms that never go down, one vote per term, and leaders that only append. Each seed combines partitions, lost, delayed, reordered and duplicated messages, crashes and restarts, membership changes, snapshots and client writes. At the end the network heals and every member must hold the same committed log.
+
+The seeds are fixed in `tests/chaos/suites.rs`, so a green run always means the same seeds passed. A failure prints the seed, the backend, the tick, the rule and the last faults, plus the command that replays it:
+
+```sh
+CHAOS_SEED=2017 cargo test --test chaos memory_five -- --nocapture
+CHAOS_SEEDS=5000..5200 cargo test --test chaos memory_five
+```
+
+The default suites take about 15 seconds in a debug build. A longer run over fresh seeds is ignored by default:
+
+```sh
+cargo test --release --features bedrock --test chaos -- --ignored --nocapture
+```
+
+## Known limits
+
+- The two-machine demo has been rehearsed on one machine only, on loopback and in network namespaces. It has not yet been run live across two separate machines.
+- The member list of a TCP cluster is fixed by `--peers` or `--cluster` when the cluster first starts. Adding and removing members works in the simulator, but is not wired up over the network.
+- There is no authentication or encryption. Run nodes on a trusted network.
+- Keys and values are text on the command line. The store itself handles arbitrary bytes.
+- Joint consensus is not used. Membership changes go one node at a time.
+
+## How it works
+
+The sections below describe the main modules. [DESIGN.md](DESIGN.md) explains the design decisions, [ROADMAP.md](ROADMAP.md) lists the milestones, and [BACKLOG.md](BACKLOG.md) is the ranked feature list.
+
+### Raft roles and terms
 
 `ballot::consensus::Node` starts as a follower and loads the saved term and
 vote from its storage backend. A new campaign increments the term and
@@ -27,7 +249,7 @@ clears the old vote. Stale terms do not affect the role or vote.
 caller is responsible for verifying a quorum first; this module does not
 implement network messages, elections, replication or leader timers.
 
-## Deterministic network simulator
+### Deterministic network simulator
 
 `ballot::sim_network::SimNetwork` takes owned messages with sender and
 receiver IDs. Drive it from a test: `send` queues a message, `advance`
@@ -43,7 +265,7 @@ are dropped when polled; healing it does not replay messages already lost.
 This transport uses no sockets, threads or wall clock. Raft timers,
 elections and TCP are separate work.
 
-## Log replication
+### Log replication
 
 `ballot::raft::Raft` is a full Raft node: it runs elections with RequestVote and
 replicates the log with AppendEntries. Call `propose` on the leader to append a
@@ -68,7 +290,7 @@ has two leaders, logs that share an index and term share the whole prefix
 before it, and a committed entry never changes, across seeds with drops,
 delay, reordering, partitions and crashes.
 
-## Key-value store and clients
+### Key-value store and clients
 
 `ballot::kv::KvStore` is the state machine. Every node applies the committed
 log to its own store in log order, so stores that reach the same index hold
@@ -95,7 +317,7 @@ matches a replay of the committed log, that a write that finished before
 another started sits earlier in the log, that every get fits a point in the
 log consistent with real time, and the Raft safety rules.
 
-## Linearizable reads
+### Linearizable reads
 
 Gets never touch the log. The leader serves them with ReadIndex
 (`Raft::read_index`), so a read never returns a value older than a write
@@ -124,7 +346,7 @@ restarts never go back in time. `ReadCheck::SkipQuorum` turns the majority
 check off; `tests/kv.rs` uses it to show an old leader then serves a stale
 read and the history checker rejects it.
 
-## Snapshots and log compaction
+### Snapshots and log compaction
 
 `KvCluster::take_snapshot` saves a node's store, client sessions included,
 as a snapshot and trims its log up to there. `KvCluster::set_snapshot_threshold`
@@ -152,7 +374,7 @@ log tails. `tests/kv.rs` runs the fault workloads with snapshots every one
 to eight entries, in memory and on disk, and checks every answer is still
 linearizable.
 
-## Persistence and restart
+### Persistence and restart
 
 `ballot::storage::DiskStorage` keeps a node's term, vote, log, snapshot and
 key-value data in files in one directory. Each storage call writes and syncs
@@ -169,7 +391,7 @@ A restarted node keeps its term, vote, snapshot and log, loads its KV store
 from the snapshot, then relearns the commit index from the leader and
 replays the committed entries after the snapshot.
 
-### Bedrock storage
+#### Bedrock storage
 
 `ballot::storage::BedrockStorage` keeps the same state in [Bedrock](https://github.com/DanielMellen-University/Bedrock)'s raft log, one checksummed journal per node. It is behind the `bedrock` feature, so a default build still has no dependencies:
 
@@ -191,7 +413,7 @@ logs match, and no committed entry is lost. `tests/kv.rs` also runs the
 client workload on disk with full cluster restarts and checks every answer
 is linearizable.
 
-## Membership changes
+### Membership changes
 
 `Raft::add_server` and `Raft::remove_server` change the cluster one node at a
 time while it runs. On a `RaftCluster`, `add_node` first puts a new node on
@@ -228,68 +450,7 @@ covers a leader removing itself, a removed node that never hears about it, a
 new node catching up from a snapshot, and members surviving a restart from
 disk.
 
-## Chaos tests
-
-`tests/chaos` runs the Raft nodes through random faults on the simulated network and checks Raft's safety rules after every tick. Each seed builds a cluster and runs 1200 to 2000 ticks of faults and client writes: partitions (one node cut off, a minority split off, a single link blocked one way), lost, delayed, reordered and duplicated messages, crashes and restarts, nodes joining and leaving, and snapshots. Then it heals the network, restarts every node, and requires one leader, every join finished and the same committed log on every member.
-
-The rules it checks:
-
-- Election safety: no term ever has two leaders.
-- Log matching: two logs with the same index and term hold the same entry, and the same entries before it.
-- Leader completeness: a new leader holds every entry committed in an earlier term.
-- State machine safety: no index is ever committed or applied with two different entries, on any node, at any time.
-- Terms never go down, a node votes once per term, and a leader only appends to its log.
-
-The checks are plain functions over a summary of each node, and `tests/chaos/checker.rs` has a test with a hand-built violation for each one. Everything random comes from the seed, so a failure prints the seed, the backend, the tick, the rule and the last faults, plus the command that replays it. This is the shape of the report (made up, nothing has failed):
-
-```text
-seed 2017 on memory broke a safety rule at tick 912: election safety: n2 and n4 both lead term 31
-recent faults:
-  t871 Split([n1, n2])
-  ...
-replay: CHAOS_SEED=2017 cargo test --test chaos memory_five -- --nocapture
-```
-
-`CHAOS_SEEDS=5000..5200` runs a different range of a suite.
-
-The seeds in `cargo test` are fixed in `tests/chaos/suites.rs`:
-
-| Suite | Nodes | Backend | Faults | Seeds |
-| --- | --- | --- | --- | --- |
-| `memory_three` | 3 | memory | partitions, loss, delay, reorder, duplicates, crashes | 1000..1040 |
-| `memory_five` | 5 | memory | same | 2000..2030 |
-| `memory_compaction` | 3 | memory | same, plus snapshots | 3000..3030 |
-| `memory_membership` | 3 | memory | same, plus joins and leaves | 4000..4030 |
-| `memory_everything` | 5 | memory | all of the above | 5000..5025 |
-| `disk_three` | 3 | disk | crashes reopen the files | 6000..6024 |
-| `disk_everything` | 3 | disk | all of the above | 7000..7024 |
-| `bedrock_three` | 3 | Bedrock | crashes reopen the journal | 8000..8012 |
-| `bedrock_everything` | 3 | Bedrock | all of the above | 9000..9012 |
-
-The Bedrock suites need `--features bedrock`. The whole set takes about 15 seconds in a debug build. For a longer run over fresh seeds (200 five-node memory runs and 60 each on disk and Bedrock, 4000 ticks apiece), use a release build:
-
-```text
-cargo test --release --features bedrock --test chaos -- --ignored --nocapture
-```
-
-## Running over TCP
-
-The same Raft messages run over real sockets. `ballot-node` is one cluster
-member and `ballot-client` talks to the cluster. Three nodes on one machine:
-
-```sh
-cargo build --release
-PEERS=1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003
-for id in 1 2 3; do
-  target/release/ballot-node --id $id --listen 127.0.0.1:700$id \
-    --peers $PEERS --data-dir /tmp/ballot/n$id &
-done
-
-target/release/ballot-client --nodes $PEERS put color blue
-target/release/ballot-client --nodes $PEERS get color
-target/release/ballot-client --nodes $PEERS local-get 2 color
-target/release/ballot-client --nodes $PEERS del color
-```
+#### TCP transport details
 
 Each node keeps its state in `--data-dir` with `DiskStorage` (or Bedrock, with
 `--storage bedrock` on a build made with `--features bedrock`), so stopping a
@@ -312,7 +473,7 @@ term 1 leader n1`.
   `--snapshot-every` sets how many applied entries trigger a snapshot.
   `--buffered` skips fsync, for tests that only kill the process.
 
-### Across machines
+#### Across machines
 
 Nodes on different machines read one cluster file, with a line `ID=HOST:PORT`
 for each node, and no `--listen`:
