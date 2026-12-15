@@ -3,7 +3,7 @@
 //! Parsing lives here, away from the programs, so it can be tested.
 
 use std::collections::BTreeMap;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -37,7 +37,7 @@ pub struct NodeArgs {
 }
 
 /// The usage text for `ballot-node`.
-pub const NODE_USAGE: &str = "usage: ballot-node --id N --listen HOST:PORT --data-dir DIR \
+pub const NODE_USAGE: &str = "usage: ballot-node --id N [--listen HOST:PORT] --data-dir DIR \
 (--peers 1=HOST:PORT,2=HOST:PORT,... | --cluster FILE | --peers-stdin) \
 [--tick-ms 20] [--snapshot-every 1000] [--buffered]";
 
@@ -152,9 +152,16 @@ impl NodeArgs {
         {
             return Err(format!("the peer list must include this node, {id}"));
         }
+        let listen = match (listen, &peers) {
+            (Some(listen), _) => listen,
+            (None, Peers::Listed(list)) => {
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, list[&id].port()))
+            }
+            (None, Peers::Stdin) => return Err("--listen is required with --peers-stdin".into()),
+        };
         Ok(Self {
             id,
-            listen: listen.ok_or("--listen is required")?,
+            listen,
             data_dir: data_dir.ok_or("--data-dir is required")?,
             peers,
             tick,
@@ -310,6 +317,15 @@ mod tests {
                 .contains("cannot read the cluster file")
         );
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_node_listens_on_every_interface_when_no_address_is_given() {
+        let line = "--id 2 --data-dir d --peers 1=10.0.0.1:7001,2=10.0.0.2:7002";
+        let parsed = NodeArgs::parse(args(line)).unwrap();
+        assert_eq!(parsed.listen.to_string(), "0.0.0.0:7002");
+        let err = NodeArgs::parse(args("--id 1 --data-dir d --peers-stdin")).unwrap_err();
+        assert!(err.contains("--listen is required"));
     }
 
     #[test]
