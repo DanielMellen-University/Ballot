@@ -4,7 +4,10 @@
 # Run the same commands on both machines with the same settings. Each machine
 # starts only its own nodes. See docs/two-machine-demo.md for the full steps.
 #
-#   scripts/two-machine-demo.sh layout
+#   scripts/two-machine-demo.sh layout     print the cluster file
+#   scripts/two-machine-demo.sh start a    start the nodes that belong on machine A
+#   scripts/two-machine-demo.sh start b    start the nodes that belong on machine B
+#   scripts/two-machine-demo.sh stop       stop every node started from this checkout
 #
 # Settings, all through environment variables:
 #
@@ -62,11 +65,99 @@ print_layout() {
   done
 }
 
+conf() {
+  echo "$BALLOT_RUN/cluster.conf"
+}
+
+# Writes the cluster file for this run.
+write_cluster() {
+  mkdir -p "$BALLOT_RUN"
+  print_layout | sort -n >"$(conf)"
+}
+
+# Prints the node ids that run on machine $1, which is a or b.
+nodes_on() {
+  pick_layout
+  case "$1" in
+    a | A) echo "$nodes_a" ;;
+    b | B) echo "$nodes_b" ;;
+    *) die "the machine is a or b, got $1" ;;
+  esac
+}
+
+pid_of() {
+  local file="$BALLOT_RUN/n$1.pid"
+  [[ -f "$file" ]] && cat "$file"
+}
+
+# True when node $1 has a live ballot-node process.
+node_running() {
+  local pid
+  pid="$(pid_of "$1")" || return 1
+  [[ "$(ps -p "$pid" -o comm= 2>/dev/null)" == ballot-node ]]
+}
+
+start_node() {
+  local id="$1" log="$BALLOT_RUN/n$1.log" seen
+  if node_running "$id"; then
+    echo "n$id is already running (pid $(pid_of "$id"))"
+    return
+  fi
+  seen=0
+  [[ -f "$log" ]] && seen="$(wc -l <"$log")"
+  echo "--- start $(date)" >>"$log"
+  nohup "$BALLOT_BIN/ballot-node" --id "$id" --cluster "$(conf)" \
+    --data-dir "$BALLOT_RUN/data/n$id" >>"$log" 2>&1 &
+  echo $! >"$BALLOT_RUN/n$id.pid"
+  local waited
+  for waited in $(seq 1 50); do
+    if tail -n +"$((seen + 1))" "$log" | grep -q '^listening '; then
+      echo "n$id started: $(tail -n +"$((seen + 1))" "$log" | grep '^advertise ')"
+      return
+    fi
+    node_running "$id" || break
+    sleep 0.1
+  done
+  tail -n 5 "$log" >&2
+  die "n$id did not start, see $log"
+}
+
+cmd_start() {
+  [[ -x "$BALLOT_BIN/ballot-node" ]] ||
+    die "no ballot-node in $BALLOT_BIN, run cargo build --release first"
+  write_cluster
+  local id
+  for id in $(nodes_on "${1:?start needs a machine, a or b}"); do
+    start_node "$id"
+  done
+}
+
+stop_node() {
+  local id="$1" pid
+  if node_running "$id"; then
+    pid="$(pid_of "$id")"
+    kill "$pid"
+    while kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
+    echo "n$id stopped"
+  fi
+  rm -f "$BALLOT_RUN/n$id.pid"
+}
+
+cmd_stop() {
+  pick_layout
+  local id
+  for id in $nodes_a $nodes_b; do
+    stop_node "$id"
+  done
+}
+
 main() {
   local command="${1:-}"
   shift || true
   case "$command" in
     layout) print_layout | sort -n ;;
+    start) cmd_start "$@" ;;
+    stop) cmd_stop ;;
     "" | help | -h | --help) usage ;;
     *) die "unknown command $command, try --help" ;;
   esac
