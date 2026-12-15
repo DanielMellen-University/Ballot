@@ -235,7 +235,8 @@ cmd_check() {
     a | A) host="$BALLOT_HOST_A" ;;
     *) host="$BALLOT_HOST_B" ;;
   esac
-  if command -v hostname >/dev/null && hostname -I >/dev/null 2>&1; then
+  if [[ "$host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && "$host" != 127.* ]] &&
+    command -v hostname >/dev/null && hostname -I >/dev/null 2>&1; then
     case " $(hostname -I) 127.0.0.1 " in
       *" $host "*) ;;
       *) echo "warning: this machine has no address $host (it has: $(hostname -I))" ;;
