@@ -192,7 +192,7 @@ impl NodeArgs {
 }
 
 /// The usage text for `ballot-client`.
-pub const CLIENT_USAGE: &str = "usage: ballot-client --nodes 1=HOST:PORT,2=HOST:PORT,... \
+pub const CLIENT_USAGE: &str = "usage: ballot-client (--nodes 1=HOST:PORT,2=HOST:PORT,... | --cluster FILE) \
 [--client-id N] [--timeout-secs 15] (put KEY VALUE | get KEY | del KEY | local-get NODE KEY)";
 
 /// One thing `ballot-client` can do.
@@ -243,6 +243,9 @@ impl ClientArgs {
                             .collect::<Vec<_>>(),
                     );
                 }
+                "--cluster" => {
+                    nodes = Some(read_cluster(&value("--cluster")?)?.into_iter().collect());
+                }
                 "--client-id" => {
                     let n = parse_number("--client-id", &value("--client-id")?)?;
                     client_id = Some(ClientId::new(n));
@@ -270,7 +273,7 @@ impl ClientArgs {
             _ => return Err(format!("cannot read the command {:?}", rest.join(" "))),
         };
         Ok(Self {
-            nodes: nodes.ok_or("--nodes is required")?,
+            nodes: nodes.ok_or("--nodes or --cluster is required")?,
             client_id,
             deadline,
             command,
@@ -445,6 +448,16 @@ mod tests {
     }
 
     #[test]
+    fn a_client_reads_its_nodes_from_a_cluster_file() {
+        let path = std::env::temp_dir().join(format!("ballot-client-{}.conf", std::process::id()));
+        std::fs::write(&path, "1=10.0.0.1:7001\n2=10.0.0.2:7002\n").unwrap();
+        let parsed = client(&format!("--cluster {} get color", path.display())).unwrap();
+        assert_eq!(parsed.nodes.len(), 2);
+        assert_eq!(parsed.nodes[1].1.to_string(), "10.0.0.2:7002");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn every_client_command_parses() {
         let nodes = "--nodes 1=127.0.0.1:7001,2=127.0.0.1:7002";
         let parsed = client(&format!(
@@ -490,7 +503,7 @@ mod tests {
     fn bad_client_lines_name_the_problem() {
         let nodes = "--nodes 1=127.0.0.1:7001";
         for (line, want) in [
-            ("get k".to_string(), "--nodes is required"),
+            ("get k".to_string(), "--nodes or --cluster is required"),
             (nodes.to_string(), "a command is required"),
             (format!("{nodes} put k"), "cannot read the command"),
             (format!("{nodes} frob k"), "cannot read the command"),
