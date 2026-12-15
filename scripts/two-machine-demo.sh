@@ -9,6 +9,8 @@
 #   scripts/two-machine-demo.sh start b    start the nodes that belong on machine B
 #   scripts/two-machine-demo.sh stop       stop every node started from this checkout
 #   scripts/two-machine-demo.sh status     show each node and whether it answers
+#   scripts/two-machine-demo.sh kill N     kill node N hard, as if its machine lost power
+#   scripts/two-machine-demo.sh restart N  start node N again on its old data
 #   scripts/two-machine-demo.sh put KEY VALUE
 #   scripts/two-machine-demo.sh get KEY           read through the leader
 #   scripts/two-machine-demo.sh local-get N KEY   read node N's own copy
@@ -191,6 +193,37 @@ client() {
   "$BALLOT_BIN/ballot-client" --cluster "$(conf)" "$@"
 }
 
+# The machine node $1 is on, a or b.
+side_of() {
+  pick_layout
+  local id
+  for id in $nodes_a; do
+    [[ "$id" == "$1" ]] && { echo a; return; }
+  done
+  for id in $nodes_b; do
+    [[ "$id" == "$1" ]] && { echo b; return; }
+  done
+  die "there is no node $1, the nodes are: $nodes_a $nodes_b"
+}
+
+cmd_kill() {
+  local id="${1:?kill needs a node id}" pid
+  side_of "$id" >/dev/null
+  node_running "$id" || die "n$id is not running on this machine"
+  pid="$(pid_of "$id")"
+  kill -9 "$pid"
+  while kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
+  rm -f "$BALLOT_RUN/n$id.pid"
+  echo "n$id killed"
+}
+
+cmd_restart() {
+  local id="${1:?restart needs a node id}"
+  side_of "$id" >/dev/null
+  write_cluster
+  start_node "$id"
+}
+
 main() {
   local command="${1:-}"
   shift || true
@@ -199,6 +232,8 @@ main() {
     start) cmd_start "$@" ;;
     stop) cmd_stop ;;
     status) cmd_status ;;
+    kill) cmd_kill "$@" ;;
+    restart) cmd_restart "$@" ;;
     put | get | del | local-get) client "$command" "$@" ;;
     "" | help | -h | --help) usage ;;
     *) die "unknown command $command, try --help" ;;
