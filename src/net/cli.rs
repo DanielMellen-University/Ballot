@@ -60,6 +60,41 @@ pub struct NodeArgs {
     pub storage: StorageKind,
 }
 
+/// The help text for `ballot-node`, printed by `--help` and `-h`.
+pub const NODE_HELP: &str = "\
+ballot-node: run one Ballot node, a Raft replica with a key-value store
+
+usage:
+  ballot-node --id N --data-dir DIR PEERS [OPTIONS]
+
+peers (give one):
+  --peers LIST       every node including this one, as 1=HOST:PORT,2=HOST:PORT,...
+  --cluster FILE     the same list in a file, one ID=HOST:PORT per line
+  --peers-stdin      one line `peers LIST` on standard input after start,
+                     needs --listen. Closing standard input stops the node
+
+options:
+  --id N             this node's id, as listed in the peers
+  --data-dir DIR     where this node keeps its term, vote, log and snapshots
+  --listen HOST:PORT address to bind (default: every interface, at this
+                     node's own port from the peers)
+  --tick-ms N        milliseconds per Raft tick (default 20)
+  --snapshot-every N take a snapshot every N applied entries, 0 for never
+                     (default 1000)
+  --buffered         do not sync writes to disk, for tests that kill the
+                     process
+  --storage KIND     disk (default) or bedrock, which needs a build with
+                     --features bedrock
+  -h, --help         print this help
+
+On start the node prints `listening HOST:PORT` and `advertise HOST:PORT`,
+then a line each time its role changes or it takes a snapshot.
+
+exit codes:
+  0  stopped
+  1  could not start or keep running
+  2  the command line is wrong";
+
 /// The usage text for `ballot-node`.
 pub const NODE_USAGE: &str = "usage: ballot-node --id N [--listen HOST:PORT] --data-dir DIR \
 (--peers 1=HOST:PORT,2=HOST:PORT,... | --cluster FILE | --peers-stdin) \

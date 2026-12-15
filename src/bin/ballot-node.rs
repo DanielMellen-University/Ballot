@@ -13,7 +13,9 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ballot::consensus::{Node, Role};
-use ballot::net::cli::{NODE_USAGE, NodeArgs, Peers, StorageKind, advertise_warning, parse_peers};
+use ballot::net::cli::{
+    NODE_HELP, NODE_USAGE, NodeArgs, Peers, StorageKind, advertise_warning, parse_peers,
+};
 use ballot::net::node::{Event, NetNode, NodeConfig};
 use ballot::net::transport::Transport;
 use ballot::raft::Raft;
@@ -21,7 +23,12 @@ use ballot::storage::{DiskStorage, Storage};
 use ballot::types::NodeId;
 
 fn main() -> ExitCode {
-    let args = match NodeArgs::parse(std::env::args().skip(1)) {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{NODE_HELP}");
+        return ExitCode::SUCCESS;
+    }
+    let args = match NodeArgs::parse(raw) {
         Ok(args) => args,
         Err(err) => {
             eprintln!("ballot-node: {err}");
