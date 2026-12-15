@@ -240,7 +240,7 @@ The rules it checks:
 - State machine safety: no index is ever committed or applied with two different entries, on any node, at any time.
 - Terms never go down, a node votes once per term, and a leader only appends to its log.
 
-The checks are plain functions over a summary of each node, and `tests/chaos/checker.rs` has a test with a hand-built violation for each one. Everything random comes from the seed, so a failure prints the seed, the backend, the tick, the rule and the last faults, plus the command that replays it:
+The checks are plain functions over a summary of each node, and `tests/chaos/checker.rs` has a test with a hand-built violation for each one. Everything random comes from the seed, so a failure prints the seed, the backend, the tick, the rule and the last faults, plus the command that replays it. This is the shape of the report (made up, nothing has failed):
 
 ```text
 seed 2017 on memory broke a safety rule at tick 912: election safety: n2 and n4 both lead term 31
