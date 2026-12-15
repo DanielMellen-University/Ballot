@@ -276,6 +276,7 @@ commands:
   get KEY            read KEY through the leader
   del KEY            remove KEY
   local-get NODE KEY read KEY from one node's own copy, which may lag
+  shell              read commands from standard input, one per line
 
 KEY and VALUE are text. A value with spaces goes in quotes.
 
@@ -290,7 +291,7 @@ points it there. A request that times out may still commit later.";
 
 /// The usage text for `ballot-client`.
 pub const CLIENT_USAGE: &str = "usage: ballot-client (--nodes 1=HOST:PORT,2=HOST:PORT,... | --cluster FILE) \
-[--client-id N] [--timeout-secs 15] (put KEY VALUE | get KEY | del KEY | local-get NODE KEY)";
+[--client-id N] [--timeout-secs 15] (put KEY VALUE | get KEY | del KEY | local-get NODE KEY | shell)";
 
 /// One thing `ballot-client` can do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -310,6 +311,28 @@ pub enum ClientCommand {
         node: NodeId,
         key: String,
     },
+    /// Reads commands from standard input until the end of input.
+    Shell,
+}
+
+/// Reads a command and its arguments, such as `["put", "k", "v"]`.
+pub fn parse_command(words: &[String]) -> Result<ClientCommand, String> {
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    Ok(match words[..] {
+        ["put", key, value] => ClientCommand::Put {
+            key: key.into(),
+            value: value.into(),
+        },
+        ["get", key] => ClientCommand::Get { key: key.into() },
+        ["del", key] => ClientCommand::Delete { key: key.into() },
+        ["local-get", node, key] => ClientCommand::LocalGet {
+            node: parse_id(node)?,
+            key: key.into(),
+        },
+        ["shell"] => ClientCommand::Shell,
+        [] => return Err("a command is required".into()),
+        [name, ..] => return Err(command_error(name, words.len() - 1)),
+    })
 }
 
 /// Why a command with `given` arguments after its name could not be read.
@@ -319,6 +342,7 @@ fn command_error(name: &str, given: usize) -> String {
         "get" => "get KEY",
         "del" => "del KEY",
         "local-get" => "local-get NODE KEY",
+        "shell" => "shell",
         _ => return format!("unknown command {name:?}"),
     };
     let word = if given == 1 { "argument" } else { "arguments" };
@@ -376,20 +400,7 @@ impl ClientArgs {
                 _ => rest.push(arg),
             }
         }
-        let command = match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-            ["put", key, value] => ClientCommand::Put {
-                key: key.into(),
-                value: value.into(),
-            },
-            ["get", key] => ClientCommand::Get { key: key.into() },
-            ["del", key] => ClientCommand::Delete { key: key.into() },
-            ["local-get", node, key] => ClientCommand::LocalGet {
-                node: parse_id(node)?,
-                key: key.into(),
-            },
-            [] => return Err("a command is required".into()),
-            [name, ..] => return Err(command_error(name, rest.len() - 1)),
-        };
+        let command = parse_command(&rest)?;
         Ok(Self {
             nodes: nodes.ok_or("--nodes or --cluster is required")?,
             client_id,
