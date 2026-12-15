@@ -7,10 +7,15 @@
 
 use std::path::Path;
 
-use bedrock::raftlog::{self, FileMedium, Medium, MemMedium, RaftLogError, RaftStore};
+use bedrock::raftlog::{
+    self, FileMedium, HardState as RawHardState, LogEntry, Medium, MemMedium, RaftLogError,
+    RaftStore, Snapshot as RawSnapshot, SnapshotMeta as RawSnapshotMeta,
+};
 
-use super::{Durability, Result, StorageError};
-use crate::types::{LogIndex, Term};
+use super::codec;
+use super::{Durability, HardState, Result, Snapshot, SnapshotMeta, Storage, StorageError};
+use crate::log::Entry;
+use crate::types::{LogIndex, NodeId, Term};
 
 /// Ballot's [`Storage`](super::Storage) on a Bedrock [`RaftStore`].
 ///
@@ -114,6 +119,119 @@ impl From<RaftLogError> for StorageError {
     }
 }
 
+/// A log entry as Bedrock stores it: its index and term, and the whole entry
+/// as the opaque payload. The payload repeats the index and term, which is how
+/// a read notices a journal that holds the wrong entry at a position.
+fn to_raw(entry: &Entry) -> LogEntry {
+    LogEntry::new(
+        entry.index.get(),
+        entry.term.get(),
+        codec::encode_entry(entry),
+    )
+}
+
+fn from_raw(raw: LogEntry) -> Result<Entry> {
+    let bad = |reason: &str| StorageError::Corrupt {
+        file: std::path::PathBuf::from("raftlog"),
+        offset: raw.index,
+        reason: reason.to_string(),
+    };
+    let entry =
+        codec::decode_entry(&raw.payload).ok_or_else(|| bad("entry payload is not an entry"))?;
+    if entry.index.get() != raw.index || entry.term.get() != raw.term {
+        return Err(bad("entry payload disagrees with its index or term"));
+    }
+    Ok(entry)
+}
+
+impl<M: Medium + Clone> Storage for BedrockStorage<M> {
+    fn hard_state(&self) -> Result<HardState> {
+        let raw = self.store.hard_state();
+        Ok(HardState {
+            term: Term::new(raw.term),
+            voted_for: raw.voted_for.map(NodeId::new),
+        })
+    }
+
+    fn save_hard_state(&mut self, state: HardState) -> Result<()> {
+        Ok(self.store.save_hard_state(RawHardState {
+            term: state.term.get(),
+            voted_for: state.voted_for.map(NodeId::get),
+        })?)
+    }
+
+    fn first_index(&self) -> Result<LogIndex> {
+        Ok(LogIndex::new(self.store.first_index()))
+    }
+
+    fn last_index(&self) -> Result<LogIndex> {
+        Ok(LogIndex::new(self.store.last_index()))
+    }
+
+    fn term_at(&self, index: LogIndex) -> Result<Term> {
+        Ok(Term::new(self.store.term_at(index.get())?))
+    }
+
+    fn entries(&self, from: LogIndex, to: LogIndex) -> Result<Vec<Entry>> {
+        self.store
+            .entries(from.get(), to.get())?
+            .into_iter()
+            .map(from_raw)
+            .collect()
+    }
+
+    fn append(&mut self, entries: &[Entry]) -> Result<()> {
+        let raw: Vec<LogEntry> = entries.iter().map(to_raw).collect();
+        Ok(self.store.append(&raw)?)
+    }
+
+    fn truncate_from(&mut self, index: LogIndex) -> Result<()> {
+        Ok(self.store.truncate_from(index.get())?)
+    }
+
+    fn snapshot(&self) -> Result<Option<Snapshot>> {
+        Ok(self.store.snapshot().map(|raw| Snapshot {
+            meta: SnapshotMeta {
+                last_index: LogIndex::new(raw.meta.last_index),
+                last_term: Term::new(raw.meta.last_term),
+            },
+            data: raw.data,
+            members: raw.members.into_iter().map(NodeId::new).collect(),
+        }))
+    }
+
+    fn save_snapshot(&mut self, snapshot: Snapshot) -> Result<()> {
+        Ok(self.store.save_snapshot(RawSnapshot {
+            meta: RawSnapshotMeta {
+                last_index: snapshot.meta.last_index.get(),
+                last_term: snapshot.meta.last_term.get(),
+            },
+            data: snapshot.data,
+            members: snapshot.members.iter().map(|id| id.get()).collect(),
+        })?)
+    }
+
+    fn kv_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self.store.kv_get(key))
+    }
+
+    fn kv_put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        Ok(self.store.kv_put(key, value)?)
+    }
+
+    fn kv_delete(&mut self, key: &[u8]) -> Result<()> {
+        Ok(self.store.kv_delete(key)?)
+    }
+
+    fn kv_pairs(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        Ok(self.store.kv_pairs())
+    }
+
+    fn kv_replace(&mut self, pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Result<()> {
+        Ok(self.store.kv_replace(pairs)?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +252,38 @@ mod tests {
         assert!(dir.join("raftlog").exists());
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn put(index: u64, term: u64) -> Entry {
+        Entry::new(
+            LogIndex::new(index),
+            Term::new(term),
+            crate::log::Command::Put {
+                key: vec![index as u8],
+                value: b"v".to_vec(),
+            },
+        )
+    }
+
+    #[test]
+    fn an_appended_entry_reads_back_whole() {
+        let mut store = BedrockStorage::in_memory();
+        store.append(&[put(1, 1), put(2, 1), put(3, 2)]).unwrap();
+        assert_eq!(store.last_index().unwrap(), LogIndex::new(3));
+        assert_eq!(store.term_at(LogIndex::new(3)).unwrap(), Term::new(2));
+        let got = store.entries(LogIndex::new(2), LogIndex::new(4)).unwrap();
+        assert_eq!(got, vec![put(2, 1), put(3, 2)]);
+    }
+
+    #[test]
+    fn a_payload_that_disagrees_with_its_index_is_corrupt() {
+        let wrong = LogEntry::new(2, 1, codec::encode_entry(&put(1, 1)));
+        assert!(matches!(
+            from_raw(wrong),
+            Err(StorageError::Corrupt { offset: 2, .. })
+        ));
+        let junk = LogEntry::new(1, 1, vec![0xff]);
+        assert!(matches!(from_raw(junk), Err(StorageError::Corrupt { .. })));
     }
 
     #[test]
