@@ -1,6 +1,15 @@
 //! The command-line programs: help, version, usage errors and exit codes.
 
-use std::process::{Command, Output};
+mod common;
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::SocketAddr;
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use common::TempDir;
 
 const CLIENT: &str = env!("CARGO_BIN_EXE_ballot-client");
 const NODE: &str = env!("CARGO_BIN_EXE_ballot-node");
@@ -98,4 +107,111 @@ fn a_client_that_reaches_no_node_exits_with_1() {
     );
     assert_eq!(code(&out), 1);
     assert!(text(&out.stderr).contains("no node answered in time"));
+}
+
+/// Three ballot-node processes on ports the system picks, stopped on drop.
+struct Cluster {
+    _dir: TempDir,
+    nodes: Vec<(Child, ChildStdin)>,
+    /// ADDR list for --nodes.
+    nodes_arg: String,
+}
+
+impl Cluster {
+    fn start(name: &str) -> Cluster {
+        let dir = TempDir::new(name);
+        let mut nodes: Vec<(Child, ChildStdin)> = Vec::new();
+        let mut addrs = Vec::new();
+        for id in 1..=3u64 {
+            let mut child = Command::new(NODE)
+                .args(["--id", &id.to_string(), "--listen", "127.0.0.1:0"])
+                .arg("--data-dir")
+                .arg(dir.path().join(format!("n{id}")))
+                .args(["--buffered", "--peers-stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("start ballot-node");
+            let stdout = child.stdout.take().unwrap();
+            let (tx, lines) = mpsc::channel::<String>();
+            thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    // Keep reading after the first line so the node never sees
+                    // a closed stdout.
+                    let _ = tx.send(line);
+                }
+            });
+            let first = lines
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the node printed nothing");
+            let addr: SocketAddr = first.strip_prefix("listening ").unwrap().parse().unwrap();
+            addrs.push(format!("{id}={addr}"));
+            let stdin = child.stdin.take().unwrap();
+            nodes.push((child, stdin));
+        }
+        let list = addrs.join(",");
+        for (_, stdin) in &mut nodes {
+            writeln!(stdin, "peers {list}").unwrap();
+        }
+        Cluster {
+            _dir: dir,
+            nodes,
+            nodes_arg: list,
+        }
+    }
+
+    fn client(&self, args: &[&str]) -> Output {
+        let mut all = vec!["--nodes", &self.nodes_arg, "--timeout-secs", "20"];
+        all.extend_from_slice(args);
+        run(CLIENT, &all)
+    }
+
+    /// Runs a client command until it succeeds or the time runs out, since
+    /// the cluster needs a moment to elect a leader.
+    fn client_ok(&self, args: &[&str]) -> Output {
+        for _ in 0..30 {
+            let out = self.client(args);
+            if code(&out) == 0 {
+                return out;
+            }
+            thread::sleep(Duration::from_millis(300));
+        }
+        self.client(args)
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        for (child, _) in &mut self.nodes {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[test]
+fn client_exit_codes_follow_the_result_of_each_command() {
+    let cluster = Cluster::start("cli-exit");
+    let out = cluster.client_ok(&["put", "greeting", "hello there"]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "OK\n");
+
+    let out = cluster.client(&["get", "greeting"]);
+    assert_eq!(code(&out), 0);
+    assert_eq!(text(&out.stdout), "hello there\n");
+
+    let out = cluster.client(&["local-get", "2", "greeting"]);
+    assert_eq!(code(&out), 0);
+    assert_eq!(text(&out.stdout), "hello there\n");
+
+    let out = cluster.client(&["get", "missing"]);
+    assert_eq!(code(&out), 3);
+    assert_eq!(text(&out.stderr), "(nil)\n");
+    assert!(out.stdout.is_empty());
+
+    let out = cluster.client(&["del", "greeting"]);
+    assert_eq!(code(&out), 0);
+    let out = cluster.client(&["get", "greeting"]);
+    assert_eq!(code(&out), 3);
 }
