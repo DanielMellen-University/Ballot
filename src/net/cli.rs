@@ -312,6 +312,19 @@ pub enum ClientCommand {
     },
 }
 
+/// Why a command with `given` arguments after its name could not be read.
+fn command_error(name: &str, given: usize) -> String {
+    let usage = match name {
+        "put" => "put KEY VALUE",
+        "get" => "get KEY",
+        "del" => "del KEY",
+        "local-get" => "local-get NODE KEY",
+        _ => return format!("unknown command {name:?}"),
+    };
+    let word = if given == 1 { "argument" } else { "arguments" };
+    format!("{name} is {usage}, got {given} {word}")
+}
+
 /// What `ballot-client` was asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientArgs {
@@ -370,7 +383,7 @@ impl ClientArgs {
                 key: key.into(),
             },
             [] => return Err("a command is required".into()),
-            _ => return Err(format!("cannot read the command {:?}", rest.join(" "))),
+            [name, ..] => return Err(command_error(name, rest.len() - 1)),
         };
         Ok(Self {
             nodes: nodes.ok_or("--nodes or --cluster is required")?,
@@ -622,8 +635,15 @@ mod tests {
         for (line, want) in [
             ("get k".to_string(), "--nodes or --cluster is required"),
             (nodes.to_string(), "a command is required"),
-            (format!("{nodes} put k"), "cannot read the command"),
-            (format!("{nodes} frob k"), "cannot read the command"),
+            (
+                format!("{nodes} put k"),
+                "put is put KEY VALUE, got 1 argument",
+            ),
+            (format!("{nodes} frob k"), "unknown command"),
+            (
+                format!("{nodes} get a b"),
+                "get is get KEY, got 2 arguments",
+            ),
             (format!("{nodes} --wat get k"), "unknown argument"),
             (
                 format!("{nodes} --timeout-secs soon get k"),
