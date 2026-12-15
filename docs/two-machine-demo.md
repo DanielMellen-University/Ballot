@@ -198,3 +198,49 @@ it missed, so the second command prints `kill`. Allow a moment for it.
 `scripts/two-machine-demo.sh stop` stops every node this machine started.
 Data and logs stay in `demo-run/` (set `BALLOT_RUN` to move it). Delete that
 folder to start over with an empty store.
+
+## How to tell it worked
+
+| Check | Expected |
+| --- | --- |
+| `layout` on both machines | The same three or five lines |
+| `status` after both starts | One node says `role leader`, the rest name it |
+| `put` on A, `local-get 3` on B | `hello`, read from node 3's own copy |
+| `kill 1`, then `put` and `get` | `OK` and the old value, with node 1 gone |
+| `restart 1`, then `local-get 1` | The write made while it was down |
+
+Each node's log is `demo-run/nN.log`. It shows `role leader term T leader nN`
+lines as leadership changes. A kill makes the survivors print a new term a
+fraction of a second to a few seconds later.
+
+## Rehearse it on one machine first
+
+Two commands run the same scripts without a second machine:
+
+```sh
+scripts/two-machine-demo.sh local
+scripts/netns-rehearsal.sh
+```
+
+`local` puts the two machines on the loopback addresses 127.0.0.1 and
+127.0.0.2 and runs every step above, ending in `PASS`. `netns-rehearsal.sh`
+gives each machine its own Linux network namespace and address with a virtual
+cable between them, so traffic crosses a real network stack. It also pulls the
+cable to machine B and plugs it back in. It needs no root, and exits with 77
+where the system does not allow unprivileged namespaces. Both run as part of
+`cargo test`.
+
+## When it does not work
+
+| Symptom | Likely cause |
+| --- | --- |
+| `status` shows the other machine's nodes as down | Firewall, wrong `BALLOT_HOST_*`, or that machine has not started yet. Test with `bash -c 'exec 3<>/dev/tcp/192.168.1.11/7003'` |
+| `check` warns that the machine has no such address | `BALLOT_HOST_A` or `BALLOT_HOST_B` is not an address of this machine, or the two are swapped |
+| `port 7001 for n1 is already in use` | Something else holds the port. Set `BALLOT_BASE_PORT` the same way on both machines |
+| A node logs a warning about advertising | The cluster file and the listening port disagree. Both machines need the same `BALLOT_*` settings |
+| `put` hangs and then fails with `no node answered in time` | No majority is reachable. Run `status` on both machines. Losing the machine that holds the majority does this |
+| `get` works but `local-get` prints `(nil)` | The node has not applied the write yet, or it is behind after a restart. Try again |
+
+Both machines must run the same build and the same layout settings. A node
+started with a different list of nodes will not agree with the others about who
+is in the cluster.
