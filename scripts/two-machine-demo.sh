@@ -8,6 +8,11 @@
 #   scripts/two-machine-demo.sh start a    start the nodes that belong on machine A
 #   scripts/two-machine-demo.sh start b    start the nodes that belong on machine B
 #   scripts/two-machine-demo.sh stop       stop every node started from this checkout
+#   scripts/two-machine-demo.sh status     show each node and whether it answers
+#   scripts/two-machine-demo.sh put KEY VALUE
+#   scripts/two-machine-demo.sh get KEY           read through the leader
+#   scripts/two-machine-demo.sh local-get N KEY   read node N's own copy
+#   scripts/two-machine-demo.sh del KEY
 #
 # Settings, all through environment variables:
 #
@@ -151,6 +156,41 @@ cmd_stop() {
   done
 }
 
+# True when something accepts connections at $1:$2 within two seconds.
+reachable() {
+  timeout 2 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$1" "$2" 2>/dev/null
+}
+
+# What node $1 last said about its role, from its log on this machine.
+last_role() {
+  local log="$BALLOT_RUN/n$1.log"
+  [[ -f "$log" ]] && grep '^role ' "$log" | tail -n 1
+}
+
+cmd_status() {
+  write_cluster
+  local line id addr host port role
+  while IFS== read -r id addr; do
+    host="${addr%:*}"
+    port="${addr##*:}"
+    if node_running "$id"; then
+      role="$(last_role "$id")"
+      echo "n$id $addr running here, ${role:-no role yet}"
+    elif reachable "$host" "$port"; then
+      echo "n$id $addr up on the other machine"
+    else
+      echo "n$id $addr down or unreachable"
+    fi
+  done <"$(conf)"
+}
+
+client() {
+  [[ -x "$BALLOT_BIN/ballot-client" ]] ||
+    die "no ballot-client in $BALLOT_BIN, run cargo build --release first"
+  write_cluster
+  "$BALLOT_BIN/ballot-client" --cluster "$(conf)" "$@"
+}
+
 main() {
   local command="${1:-}"
   shift || true
@@ -158,6 +198,8 @@ main() {
     layout) print_layout | sort -n ;;
     start) cmd_start "$@" ;;
     stop) cmd_stop ;;
+    status) cmd_status ;;
+    put | get | del | local-get) client "$command" "$@" ;;
     "" | help | -h | --help) usage ;;
     *) die "unknown command $command, try --help" ;;
   esac
