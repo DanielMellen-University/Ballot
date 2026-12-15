@@ -111,3 +111,24 @@ fn the_readme_shows_the_output_of_the_default_run() {
     let out = sim(&[]);
     assert_eq!(shown, text(&out.stdout));
 }
+
+#[test]
+fn the_readme_covers_what_a_new_reader_needs() {
+    let readme = include_str!("../README.md");
+    for heading in [
+        "## Features",
+        "## Build and test",
+        "## Run the simulation",
+        "## Run three nodes on one machine",
+        "## Two-machine demo",
+        "## Bedrock storage",
+        "## Chaos tests",
+        "## Known limits",
+    ] {
+        assert!(readme.contains(heading), "README lacks {heading}");
+    }
+    assert!(readme.contains("docs/two-machine-demo.md"));
+    assert!(readme.contains("cargo run --release --bin ballot-sim"));
+    assert!(readme.contains("not yet been run live across two separate machines"));
+    assert!(!readme.contains('\u{2014}'), "README has an em dash");
+}
