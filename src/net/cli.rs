@@ -60,6 +60,42 @@ pub struct NodeArgs {
     pub storage: StorageKind,
 }
 
+/// The help text for `ballot-node`, printed by `--help` and `-h`.
+pub const NODE_HELP: &str = "\
+ballot-node: run one Ballot node, a Raft replica with a key-value store
+
+usage:
+  ballot-node --id N --data-dir DIR PEERS [OPTIONS]
+
+peers (give one):
+  --peers LIST       every node including this one, as 1=HOST:PORT,2=HOST:PORT,...
+  --cluster FILE     the same list in a file, one ID=HOST:PORT per line
+  --peers-stdin      one line `peers LIST` on standard input after start,
+                     needs --listen. Closing standard input stops the node
+
+options:
+  --id N             this node's id, as listed in the peers
+  --data-dir DIR     where this node keeps its term, vote, log and snapshots
+  --listen HOST:PORT address to bind (default: every interface, at this
+                     node's own port from the peers)
+  --tick-ms N        milliseconds per Raft tick (default 20)
+  --snapshot-every N take a snapshot every N applied entries, 0 for never
+                     (default 1000)
+  --buffered         do not sync writes to disk, for tests that kill the
+                     process
+  --storage KIND     disk (default) or bedrock, which needs a build with
+                     --features bedrock
+  -h, --help         print this help
+  -V, --version      print the version
+
+On start the node prints `listening HOST:PORT` and `advertise HOST:PORT`,
+then a line each time its role changes or it takes a snapshot.
+
+exit codes:
+  0  stopped
+  1  could not start or keep running
+  2  the command line is wrong";
+
 /// The usage text for `ballot-node`.
 pub const NODE_USAGE: &str = "usage: ballot-node --id N [--listen HOST:PORT] --data-dir DIR \
 (--peers 1=HOST:PORT,2=HOST:PORT,... | --cluster FILE | --peers-stdin) \
@@ -218,9 +254,45 @@ impl NodeArgs {
     }
 }
 
+/// The help text for `ballot-client`, printed by `--help` and `-h`.
+pub const CLIENT_HELP: &str = "\
+ballot-client: read and write a Ballot cluster over TCP
+
+usage:
+  ballot-client (--nodes LIST | --cluster FILE) [OPTIONS] COMMAND
+
+nodes:
+  --nodes LIST       every node, as 1=HOST:PORT,2=HOST:PORT,...
+  --cluster FILE     the same list in a file, one ID=HOST:PORT per line
+
+options:
+  --client-id N      client id for retry deduplication (default: new each run)
+  --timeout-secs N   give up on a request after N seconds (default 15)
+  -h, --help         print this help
+  -V, --version      print the version
+
+commands:
+  put KEY VALUE      store VALUE under KEY
+  get KEY            read KEY through the leader
+  del KEY            remove KEY
+  local-get NODE KEY read KEY from one node's own copy, which may lag
+  shell              read commands from standard input, one per line
+
+A key or value that starts with a dash goes after `--`.
+KEY and VALUE are text. A value with spaces goes in quotes.
+
+exit codes:
+  0  done
+  1  no node answered in time, or a node sent a bad reply
+  2  the command line is wrong
+  3  the key does not exist (get and local-get print (nil))
+
+The client starts with the first node and follows the leader when a node
+points it there. A request that times out may still commit later.";
+
 /// The usage text for `ballot-client`.
 pub const CLIENT_USAGE: &str = "usage: ballot-client (--nodes 1=HOST:PORT,2=HOST:PORT,... | --cluster FILE) \
-[--client-id N] [--timeout-secs 15] (put KEY VALUE | get KEY | del KEY | local-get NODE KEY)";
+[--client-id N] [--timeout-secs 15] (put KEY VALUE | get KEY | del KEY | local-get NODE KEY | shell)";
 
 /// One thing `ballot-client` can do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,6 +312,42 @@ pub enum ClientCommand {
         node: NodeId,
         key: String,
     },
+    /// Reads commands from standard input until the end of input.
+    Shell,
+}
+
+/// Reads a command and its arguments, such as `["put", "k", "v"]`.
+pub fn parse_command(words: &[String]) -> Result<ClientCommand, String> {
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    Ok(match words[..] {
+        ["put", key, value] => ClientCommand::Put {
+            key: key.into(),
+            value: value.into(),
+        },
+        ["get", key] => ClientCommand::Get { key: key.into() },
+        ["del", key] => ClientCommand::Delete { key: key.into() },
+        ["local-get", node, key] => ClientCommand::LocalGet {
+            node: parse_id(node)?,
+            key: key.into(),
+        },
+        ["shell"] => ClientCommand::Shell,
+        [] => return Err("a command is required".into()),
+        [name, ..] => return Err(command_error(name, words.len() - 1)),
+    })
+}
+
+/// Why a command with `given` arguments after its name could not be read.
+fn command_error(name: &str, given: usize) -> String {
+    let usage = match name {
+        "put" => "put KEY VALUE",
+        "get" => "get KEY",
+        "del" => "del KEY",
+        "local-get" => "local-get NODE KEY",
+        "shell" => "shell",
+        _ => return format!("unknown command {name:?}"),
+    };
+    let word = if given == 1 { "argument" } else { "arguments" };
+    format!("{name} is {usage}, got {given} {word}")
 }
 
 /// What `ballot-client` was asked to do.
@@ -259,10 +367,21 @@ impl ClientArgs {
         let mut client_id = None;
         let mut deadline = Duration::from_secs(15);
         let mut rest = Vec::new();
+        let args: Vec<String> = args.into_iter().collect();
+        let has = |flag: &str| args.iter().any(|a| a == flag);
+        if has("--nodes") && has("--cluster") {
+            return Err("give --nodes or --cluster, not both".into());
+        }
         let mut args = args.into_iter();
+        let mut literal = false;
         while let Some(arg) = args.next() {
             let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
+            if literal {
+                rest.push(arg);
+                continue;
+            }
             match arg.as_str() {
+                "--" => literal = true,
                 "--nodes" => {
                     nodes = Some(
                         parse_peers(&value("--nodes")?)?
@@ -279,26 +398,16 @@ impl ClientArgs {
                 }
                 "--timeout-secs" => {
                     let n = parse_number("--timeout-secs", &value("--timeout-secs")?)?;
+                    if n == 0 {
+                        return Err("--timeout-secs must be at least 1".into());
+                    }
                     deadline = Duration::from_secs(n);
                 }
                 flag if flag.starts_with("--") => return Err(format!("unknown argument {flag:?}")),
                 _ => rest.push(arg),
             }
         }
-        let command = match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-            ["put", key, value] => ClientCommand::Put {
-                key: key.into(),
-                value: value.into(),
-            },
-            ["get", key] => ClientCommand::Get { key: key.into() },
-            ["del", key] => ClientCommand::Delete { key: key.into() },
-            ["local-get", node, key] => ClientCommand::LocalGet {
-                node: parse_id(node)?,
-                key: key.into(),
-            },
-            [] => return Err("a command is required".into()),
-            _ => return Err(format!("cannot read the command {:?}", rest.join(" "))),
-        };
+        let command = parse_command(&rest)?;
         Ok(Self {
             nodes: nodes.ok_or("--nodes or --cluster is required")?,
             client_id,
@@ -502,6 +611,51 @@ mod tests {
     }
 
     #[test]
+    fn shell_parses_and_takes_no_arguments() {
+        let nodes = "--nodes 1=127.0.0.1:7001";
+        assert_eq!(
+            client(&format!("{nodes} shell")).unwrap().command,
+            ClientCommand::Shell
+        );
+        let err = client(&format!("{nodes} shell now")).unwrap_err();
+        assert!(err.contains("shell is shell, got 1 argument"), "{err}");
+        assert!(CLIENT_HELP.contains("shell"));
+        assert!(CLIENT_USAGE.contains("shell"));
+    }
+
+    #[test]
+    fn a_double_dash_ends_the_options() {
+        let nodes = "--nodes 1=127.0.0.1:7001";
+        let parsed = client(&format!("{nodes} get -- --help")).unwrap();
+        assert_eq!(
+            parsed.command,
+            ClientCommand::Get {
+                key: "--help".into()
+            }
+        );
+        let parsed = client(&format!("{nodes} put -- -- -V")).unwrap();
+        assert_eq!(
+            parsed.command,
+            ClientCommand::Put {
+                key: "--".into(),
+                value: "-V".into()
+            }
+        );
+        assert!(client(&format!("{nodes} -- --wat get k")).is_err());
+    }
+
+    #[test]
+    fn both_node_sources_are_refused() {
+        for line in [
+            "--cluster x --nodes 1=127.0.0.1:1 get k",
+            "--nodes 1=127.0.0.1:1 --cluster x get k",
+        ] {
+            let e = client(line).unwrap_err();
+            assert!(e.contains("not both"), "{line}: {e}");
+        }
+    }
+
+    #[test]
     fn every_client_command_parses() {
         let nodes = "--nodes 1=127.0.0.1:7001,2=127.0.0.1:7002";
         let parsed = client(&format!(
@@ -549,14 +703,26 @@ mod tests {
         for (line, want) in [
             ("get k".to_string(), "--nodes or --cluster is required"),
             (nodes.to_string(), "a command is required"),
-            (format!("{nodes} put k"), "cannot read the command"),
-            (format!("{nodes} frob k"), "cannot read the command"),
+            (
+                format!("{nodes} put k"),
+                "put is put KEY VALUE, got 1 argument",
+            ),
+            (format!("{nodes} frob k"), "unknown command"),
+            (
+                format!("{nodes} get a b"),
+                "get is get KEY, got 2 arguments",
+            ),
             (format!("{nodes} --wat get k"), "unknown argument"),
             (
                 format!("{nodes} --timeout-secs soon get k"),
                 "needs a number",
             ),
             (format!("{nodes} local-get zero k"), "node ids are numbers"),
+            (format!("{nodes} --timeout-secs 0 get k"), "at least 1"),
+            (
+                format!("{nodes} --cluster missing.conf get k"),
+                "give --nodes or --cluster, not both",
+            ),
         ] {
             let err = client(&line).unwrap_err();
             assert!(err.contains(want), "{line:?} gave {err:?}");

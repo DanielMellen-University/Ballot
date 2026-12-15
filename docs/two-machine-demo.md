@@ -234,6 +234,9 @@ cable to machine B and plugs it back in. It needs no root, and exits with 77
 where the system does not allow unprivileged namespaces. Both run as part of
 `cargo test`.
 
+The demo has been rehearsed this way, on one machine. A live run across two
+separate machines has not been done yet.
+
 ## When it does not work
 
 | Symptom | Likely cause |
