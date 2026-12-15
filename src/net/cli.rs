@@ -349,6 +349,9 @@ impl ClientArgs {
                 }
                 "--timeout-secs" => {
                     let n = parse_number("--timeout-secs", &value("--timeout-secs")?)?;
+                    if n == 0 {
+                        return Err("--timeout-secs must be at least 1".into());
+                    }
                     deadline = Duration::from_secs(n);
                 }
                 flag if flag.starts_with("--") => return Err(format!("unknown argument {flag:?}")),
@@ -627,6 +630,7 @@ mod tests {
                 "needs a number",
             ),
             (format!("{nodes} local-get zero k"), "node ids are numbers"),
+            (format!("{nodes} --timeout-secs 0 get k"), "at least 1"),
         ] {
             let err = client(&line).unwrap_err();
             assert!(err.contains(want), "{line:?} gave {err:?}");
