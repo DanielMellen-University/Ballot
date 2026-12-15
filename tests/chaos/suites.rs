@@ -61,3 +61,15 @@ fn memory_membership() {
     assert!(totals.stats.joins > 20, "{}", totals.stats.joins);
     assert!(totals.stats.leaves > 5, "{}", totals.stats.leaves);
 }
+
+pub const MEMORY_EVERYTHING: Suite = Suite {
+    name: "memory_everything",
+    seeds: 5000..5025,
+    config: || Config::new(5, 2000).with_membership().with_compaction(),
+};
+
+#[test]
+fn memory_everything() {
+    let totals = run_suite::<Memory>(&MEMORY_EVERYTHING);
+    assert!(totals.stats.joins > 10 && totals.stats.compactions > 100);
+}
