@@ -3,7 +3,7 @@
 //! Parsing lives here, away from the programs, so it can be tested.
 
 use std::collections::BTreeMap;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -37,8 +37,8 @@ pub struct NodeArgs {
 }
 
 /// The usage text for `ballot-node`.
-pub const NODE_USAGE: &str = "usage: ballot-node --id N --listen HOST:PORT --data-dir DIR \
-(--peers 1=HOST:PORT,2=HOST:PORT,... | --peers-stdin) \
+pub const NODE_USAGE: &str = "usage: ballot-node --id N [--listen HOST:PORT] --data-dir DIR \
+(--peers 1=HOST:PORT,2=HOST:PORT,... | --cluster FILE | --peers-stdin) \
 [--tick-ms 20] [--snapshot-every 1000] [--buffered]";
 
 /// Resolves `text` to one socket address.
@@ -65,6 +65,57 @@ pub fn parse_peers(text: &str) -> Result<BTreeMap<NodeId, SocketAddr>, String> {
         return Err("the peer list is empty".into());
     }
     Ok(peers)
+}
+
+/// Parses a cluster file: one `ID=HOST:PORT` per line, with blank lines and
+/// `#` comments ignored. Every machine reads the same file, so it holds the
+/// address each node can be reached at, not the address it binds to.
+pub fn parse_cluster(text: &str) -> Result<BTreeMap<NodeId, SocketAddr>, String> {
+    let mut peers = BTreeMap::new();
+    for (number, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (id, addr) = line
+            .split_once('=')
+            .ok_or_else(|| format!("line {}: expected ID=ADDRESS, got {line:?}", number + 1))?;
+        let id = parse_id(id.trim()).map_err(|err| format!("line {}: {err}", number + 1))?;
+        let addr = parse_addr(addr.trim()).map_err(|err| format!("line {}: {err}", number + 1))?;
+        if peers.insert(id, addr).is_some() {
+            return Err(format!("line {}: {id} is listed twice", number + 1));
+        }
+    }
+    if peers.is_empty() {
+        return Err("the cluster file lists no nodes".into());
+    }
+    Ok(peers)
+}
+
+/// A warning when other nodes would dial a port this node does not listen on,
+/// or an address that is only this machine while the others are not.
+pub fn advertise_warning(bound: SocketAddr, advertised: SocketAddr) -> Option<String> {
+    if bound.port() != advertised.port() {
+        return Some(format!(
+            "listening on port {} but the peer list tells the others to dial port {}",
+            bound.port(),
+            advertised.port()
+        ));
+    }
+    if !bound.ip().is_unspecified() && bound.ip() != advertised.ip() {
+        return Some(format!(
+            "listening on {} but the peer list tells the others to dial {}",
+            bound.ip(),
+            advertised.ip()
+        ));
+    }
+    None
+}
+
+fn read_cluster(path: &str) -> Result<BTreeMap<NodeId, SocketAddr>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|err| format!("cannot read the cluster file {path}: {err}"))?;
+    parse_cluster(&text).map_err(|err| format!("{path}: {err}"))
 }
 
 fn parse_id(text: &str) -> Result<NodeId, String> {
@@ -97,6 +148,7 @@ impl NodeArgs {
                 "--listen" => listen = Some(parse_addr(&value("--listen")?)?),
                 "--data-dir" => data_dir = Some(PathBuf::from(value("--data-dir")?)),
                 "--peers" => peers = Some(Peers::Listed(parse_peers(&value("--peers")?)?)),
+                "--cluster" => peers = Some(Peers::Listed(read_cluster(&value("--cluster")?)?)),
                 "--peers-stdin" => peers = Some(Peers::Stdin),
                 "--tick-ms" => {
                     let ms = parse_number("--tick-ms", &value("--tick-ms")?)?;
@@ -114,15 +166,22 @@ impl NodeArgs {
             }
         }
         let id = id.ok_or("--id is required")?;
-        let peers = peers.ok_or("--peers or --peers-stdin is required")?;
+        let peers = peers.ok_or("--peers, --cluster or --peers-stdin is required")?;
         if let Peers::Listed(list) = &peers
             && !list.contains_key(&id)
         {
-            return Err(format!("--peers must include this node, {id}"));
+            return Err(format!("the peer list must include this node, {id}"));
         }
+        let listen = match (listen, &peers) {
+            (Some(listen), _) => listen,
+            (None, Peers::Listed(list)) => {
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, list[&id].port()))
+            }
+            (None, Peers::Stdin) => return Err("--listen is required with --peers-stdin".into()),
+        };
         Ok(Self {
             id,
-            listen: listen.ok_or("--listen is required")?,
+            listen,
             data_dir: data_dir.ok_or("--data-dir is required")?,
             peers,
             tick,
@@ -133,7 +192,7 @@ impl NodeArgs {
 }
 
 /// The usage text for `ballot-client`.
-pub const CLIENT_USAGE: &str = "usage: ballot-client --nodes 1=HOST:PORT,2=HOST:PORT,... \
+pub const CLIENT_USAGE: &str = "usage: ballot-client (--nodes 1=HOST:PORT,2=HOST:PORT,... | --cluster FILE) \
 [--client-id N] [--timeout-secs 15] (put KEY VALUE | get KEY | del KEY | local-get NODE KEY)";
 
 /// One thing `ballot-client` can do.
@@ -184,6 +243,9 @@ impl ClientArgs {
                             .collect::<Vec<_>>(),
                     );
                 }
+                "--cluster" => {
+                    nodes = Some(read_cluster(&value("--cluster")?)?.into_iter().collect());
+                }
                 "--client-id" => {
                     let n = parse_number("--client-id", &value("--client-id")?)?;
                     client_id = Some(ClientId::new(n));
@@ -211,7 +273,7 @@ impl ClientArgs {
             _ => return Err(format!("cannot read the command {:?}", rest.join(" "))),
         };
         Ok(Self {
-            nodes: nodes.ok_or("--nodes is required")?,
+            nodes: nodes.ok_or("--nodes or --cluster is required")?,
             client_id,
             deadline,
             command,
@@ -225,6 +287,85 @@ mod tests {
 
     fn args(text: &str) -> Vec<String> {
         text.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn a_cluster_file_lists_one_node_per_line() {
+        let text = "# demo\n1=10.0.0.1:7001\n\n2 = 10.0.0.1:7002  # second\n3=10.0.0.2:7003\n";
+        let peers = parse_cluster(text).unwrap();
+        assert_eq!(peers.len(), 3);
+        assert_eq!(peers[&NodeId::new(2)].to_string(), "10.0.0.1:7002");
+        assert_eq!(peers[&NodeId::new(3)].ip().to_string(), "10.0.0.2");
+    }
+
+    #[test]
+    fn a_bad_cluster_file_names_the_line() {
+        assert!(parse_cluster("").unwrap_err().contains("no nodes"));
+        assert!(
+            parse_cluster("1=10.0.0.1:7001\nnonsense")
+                .unwrap_err()
+                .starts_with("line 2")
+        );
+        assert!(
+            parse_cluster("0=10.0.0.1:7001")
+                .unwrap_err()
+                .starts_with("line 1")
+        );
+        assert!(
+            parse_cluster("1=10.0.0.1:7001\n1=10.0.0.2:7001")
+                .unwrap_err()
+                .contains("twice")
+        );
+    }
+
+    #[test]
+    fn a_cluster_file_stands_in_for_a_peer_list() {
+        let path = std::env::temp_dir().join(format!("ballot-cli-{}.conf", std::process::id()));
+        std::fs::write(&path, "1=127.0.0.1:7001\n2=127.0.0.2:7002\n").unwrap();
+        let line = format!(
+            "--id 2 --listen 0.0.0.0:7002 --data-dir d --cluster {}",
+            path.display()
+        );
+        let parsed = NodeArgs::parse(args(&line)).unwrap();
+        let Peers::Listed(peers) = parsed.peers else {
+            panic!("expected a list");
+        };
+        assert_eq!(peers[&NodeId::new(2)].to_string(), "127.0.0.2:7002");
+        let missing = NodeArgs::parse(args(
+            "--id 1 --listen 0.0.0.0:1 --data-dir d --cluster /no/such",
+        ));
+        assert!(
+            missing
+                .unwrap_err()
+                .contains("cannot read the cluster file")
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_node_listens_on_every_interface_when_no_address_is_given() {
+        let line = "--id 2 --data-dir d --peers 1=10.0.0.1:7001,2=10.0.0.2:7002";
+        let parsed = NodeArgs::parse(args(line)).unwrap();
+        assert_eq!(parsed.listen.to_string(), "0.0.0.0:7002");
+        let err = NodeArgs::parse(args("--id 1 --data-dir d --peers-stdin")).unwrap_err();
+        assert!(err.contains("--listen is required"));
+    }
+
+    #[test]
+    fn a_mismatch_between_bound_and_advertised_addresses_is_reported() {
+        let addr = |text: &str| text.parse::<SocketAddr>().unwrap();
+        assert_eq!(
+            advertise_warning(addr("0.0.0.0:7001"), addr("10.0.0.1:7001")),
+            None
+        );
+        assert_eq!(
+            advertise_warning(addr("10.0.0.1:7001"), addr("10.0.0.1:7001")),
+            None
+        );
+        let port = advertise_warning(addr("0.0.0.0:7001"), addr("10.0.0.1:7002")).unwrap();
+        assert!(port.contains("7001") && port.contains("7002"));
+        let ip = advertise_warning(addr("127.0.0.1:7001"), addr("10.0.0.1:7001")).unwrap();
+        assert!(ip.contains("127.0.0.1") && ip.contains("10.0.0.1"));
     }
 
     #[test]
@@ -269,7 +410,10 @@ mod tests {
                 "--listen 127.0.0.1:0 --data-dir d --peers-stdin".to_string(),
                 "--id is required",
             ),
-            (base.to_string(), "--peers or --peers-stdin is required"),
+            (
+                base.to_string(),
+                "--peers, --cluster or --peers-stdin is required",
+            ),
             (with("--peers 2=127.0.0.1:1"), "must include this node"),
             (with("--peers-stdin --tick-ms 0"), "at least 1"),
             (with("--peers-stdin --tick-ms x"), "needs a number"),
@@ -301,6 +445,16 @@ mod tests {
 
     fn client(line: &str) -> Result<ClientArgs, String> {
         ClientArgs::parse(args(line))
+    }
+
+    #[test]
+    fn a_client_reads_its_nodes_from_a_cluster_file() {
+        let path = std::env::temp_dir().join(format!("ballot-client-{}.conf", std::process::id()));
+        std::fs::write(&path, "1=10.0.0.1:7001\n2=10.0.0.2:7002\n").unwrap();
+        let parsed = client(&format!("--cluster {} get color", path.display())).unwrap();
+        assert_eq!(parsed.nodes.len(), 2);
+        assert_eq!(parsed.nodes[1].1.to_string(), "10.0.0.2:7002");
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -349,7 +503,7 @@ mod tests {
     fn bad_client_lines_name_the_problem() {
         let nodes = "--nodes 1=127.0.0.1:7001";
         for (line, want) in [
-            ("get k".to_string(), "--nodes is required"),
+            ("get k".to_string(), "--nodes or --cluster is required"),
             (nodes.to_string(), "a command is required"),
             (format!("{nodes} put k"), "cannot read the command"),
             (format!("{nodes} frob k"), "cannot read the command"),

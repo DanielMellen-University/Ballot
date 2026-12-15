@@ -253,9 +253,38 @@ term 1 leader n1`.
   `--snapshot-every` sets how many applied entries trigger a snapshot.
   `--buffered` skips fsync, for tests that only kill the process.
 
-The member list is fixed by `--peers` when the cluster first starts. Adding
+### Across machines
+
+Nodes on different machines read one cluster file, with a line `ID=HOST:PORT`
+for each node, and no `--listen`:
+
+```
+1=192.168.1.10:7001
+2=192.168.1.10:7002
+3=192.168.1.11:7003
+```
+
+```sh
+ballot-node --id 3 --cluster cluster.conf --data-dir /var/lib/ballot/n3
+ballot-client --cluster cluster.conf put greeting hello
+```
+
+The address in the file is the one the other nodes dial. Without `--listen` a
+node binds every interface at its own port, and prints `advertise HOST:PORT`
+so you can check it matches. [docs/two-machine-demo.md](docs/two-machine-demo.md)
+has the full steps for two machines, including ports and firewall rules, with
+`scripts/two-machine-demo.sh` to start, kill and read from each side.
+
+The member list is fixed by `--peers` or `--cluster` when the cluster first starts. Adding
 and removing members over the network is not wired up yet. There is no
 authentication or encryption, so bind to a trusted network.
+
+`tests/two_machine.rs` starts the same layout the demo uses, split over two
+loopback addresses from one cluster file. It writes through one side and reads
+from the other, kills each node in turn, loses a whole side and brings it back,
+and runs a five node split. `tests/two_machine_script.rs` and
+`tests/two_machine_netns.rs` run the demo scripts, the second inside two Linux
+network namespaces joined by a virtual cable.
 
 `tests/tcp_cluster.rs` starts three node processes on port zero, hands them
 each other's ports over standard input, waits for a leader, replicates a

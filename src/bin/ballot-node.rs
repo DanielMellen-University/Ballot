@@ -1,7 +1,8 @@
 //! One Ballot node: Raft and the key-value store behind a TCP port.
 //!
-//! On start it prints `listening HOST:PORT`, then a line each time its role
-//! changes or it takes a snapshot.
+//! On start it prints `listening HOST:PORT`, then `advertise HOST:PORT` with
+//! the address the other nodes are told to dial, then a line each time its
+//! role changes or it takes a snapshot.
 
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, Write};
@@ -12,7 +13,7 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ballot::consensus::{Node, Role};
-use ballot::net::cli::{NODE_USAGE, NodeArgs, Peers, parse_peers};
+use ballot::net::cli::{NODE_USAGE, NodeArgs, Peers, advertise_warning, parse_peers};
 use ballot::net::node::{Event, NetNode, NodeConfig};
 use ballot::net::transport::Transport;
 use ballot::raft::Raft;
@@ -72,9 +73,14 @@ fn run(args: NodeArgs) -> Result<(), String> {
         }
     };
     let members: BTreeSet<NodeId> = peers.keys().copied().collect();
-    if !members.contains(&args.id) {
+    let Some(advertised) = peers.get(&args.id).copied() else {
         return Err(format!("the peer list does not include {}", args.id));
+    };
+    println!("advertise {advertised}");
+    if let Some(warning) = advertise_warning(transport.local_addr(), advertised) {
+        eprintln!("ballot-node: warning: {warning}");
     }
+    io::stdout().flush().map_err(|err| err.to_string())?;
     for (&id, &addr) in &peers {
         if id != args.id {
             transport
