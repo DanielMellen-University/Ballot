@@ -38,7 +38,7 @@ pub struct NodeArgs {
 
 /// The usage text for `ballot-node`.
 pub const NODE_USAGE: &str = "usage: ballot-node --id N --listen HOST:PORT --data-dir DIR \
-(--peers 1=HOST:PORT,2=HOST:PORT,... | --peers-stdin) \
+(--peers 1=HOST:PORT,2=HOST:PORT,... | --cluster FILE | --peers-stdin) \
 [--tick-ms 20] [--snapshot-every 1000] [--buffered]";
 
 /// Resolves `text` to one socket address.
@@ -92,6 +92,12 @@ pub fn parse_cluster(text: &str) -> Result<BTreeMap<NodeId, SocketAddr>, String>
     Ok(peers)
 }
 
+fn read_cluster(path: &str) -> Result<BTreeMap<NodeId, SocketAddr>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|err| format!("cannot read the cluster file {path}: {err}"))?;
+    parse_cluster(&text).map_err(|err| format!("{path}: {err}"))
+}
+
 fn parse_id(text: &str) -> Result<NodeId, String> {
     match text.parse::<u64>() {
         Ok(0) | Err(_) => Err(format!("node ids are numbers from 1, got {text:?}")),
@@ -122,6 +128,7 @@ impl NodeArgs {
                 "--listen" => listen = Some(parse_addr(&value("--listen")?)?),
                 "--data-dir" => data_dir = Some(PathBuf::from(value("--data-dir")?)),
                 "--peers" => peers = Some(Peers::Listed(parse_peers(&value("--peers")?)?)),
+                "--cluster" => peers = Some(Peers::Listed(read_cluster(&value("--cluster")?)?)),
                 "--peers-stdin" => peers = Some(Peers::Stdin),
                 "--tick-ms" => {
                     let ms = parse_number("--tick-ms", &value("--tick-ms")?)?;
@@ -139,11 +146,11 @@ impl NodeArgs {
             }
         }
         let id = id.ok_or("--id is required")?;
-        let peers = peers.ok_or("--peers or --peers-stdin is required")?;
+        let peers = peers.ok_or("--peers, --cluster or --peers-stdin is required")?;
         if let Peers::Listed(list) = &peers
             && !list.contains_key(&id)
         {
-            return Err(format!("--peers must include this node, {id}"));
+            return Err(format!("the peer list must include this node, {id}"));
         }
         Ok(Self {
             id,
@@ -282,6 +289,30 @@ mod tests {
     }
 
     #[test]
+    fn a_cluster_file_stands_in_for_a_peer_list() {
+        let path = std::env::temp_dir().join(format!("ballot-cli-{}.conf", std::process::id()));
+        std::fs::write(&path, "1=127.0.0.1:7001\n2=127.0.0.2:7002\n").unwrap();
+        let line = format!(
+            "--id 2 --listen 0.0.0.0:7002 --data-dir d --cluster {}",
+            path.display()
+        );
+        let parsed = NodeArgs::parse(args(&line)).unwrap();
+        let Peers::Listed(peers) = parsed.peers else {
+            panic!("expected a list");
+        };
+        assert_eq!(peers[&NodeId::new(2)].to_string(), "127.0.0.2:7002");
+        let missing = NodeArgs::parse(args(
+            "--id 1 --listen 0.0.0.0:1 --data-dir d --cluster /no/such",
+        ));
+        assert!(
+            missing
+                .unwrap_err()
+                .contains("cannot read the cluster file")
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn a_full_command_line_parses() {
         let parsed = NodeArgs::parse(args(
             "--id 2 --listen 127.0.0.1:7002 --data-dir /tmp/n2 \
@@ -323,7 +354,10 @@ mod tests {
                 "--listen 127.0.0.1:0 --data-dir d --peers-stdin".to_string(),
                 "--id is required",
             ),
-            (base.to_string(), "--peers or --peers-stdin is required"),
+            (
+                base.to_string(),
+                "--peers, --cluster or --peers-stdin is required",
+            ),
             (with("--peers 2=127.0.0.1:1"), "must include this node"),
             (with("--peers-stdin --tick-ms 0"), "at least 1"),
             (with("--peers-stdin --tick-ms x"), "needs a number"),
