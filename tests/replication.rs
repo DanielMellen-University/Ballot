@@ -183,6 +183,33 @@ fn writes_commit_on_every_node_and_apply_in_order() {
 }
 
 #[test]
+fn duplicated_messages_change_nothing_about_what_commits() {
+    for size in [3, 5] {
+        for seed in 0..20 {
+            let mut cluster = RaftCluster::new(size, seed);
+            assert!(cluster.net_mut().set_duplicate_per_thousand(500));
+            cluster.net_mut().set_delay_range(0, 3);
+            cluster.net_mut().set_reorder_same_tick(true);
+            let mut checker = Checker::default();
+            settle(&mut cluster, &mut checker, 500);
+            let proposed: Vec<Command> = (0..20).map(put).collect();
+            for command in &proposed {
+                cluster.propose(command.clone()).unwrap();
+                tick(&mut cluster, &mut checker, 2);
+            }
+            settle(&mut cluster, &mut checker, 300);
+            for node in cluster.nodes() {
+                assert_eq!(
+                    commands(node.applied()),
+                    proposed,
+                    "size {size} seed {seed}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_write_commits_on_a_bare_majority_and_crashed_nodes_catch_up() {
     let mut cluster = RaftCluster::new(5, 3);
     let mut checker = Checker::default();

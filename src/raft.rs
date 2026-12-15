@@ -1495,7 +1495,8 @@ impl<S: Reopen> RaftCluster<S> {
             .ok_or(ProposeError::NotLeader { leader: None })?;
         let proposal = node.propose(command)?;
         for message in proposal.messages {
-            self.net.send(message.from, message.to, message.payload);
+            self.net
+                .send_cloned(message.from, message.to, message.payload);
         }
         Ok(proposal.index)
     }
@@ -1506,7 +1507,8 @@ impl<S: Reopen> RaftCluster<S> {
             .node_mut(id)
             .ok_or(ProposeError::NotLeader { leader: None })?;
         for message in node.read_index(read)? {
-            self.net.send(message.from, message.to, message.payload);
+            self.net
+                .send_cloned(message.from, message.to, message.payload);
         }
         Ok(())
     }
@@ -1546,7 +1548,8 @@ impl<S: Reopen> RaftCluster<S> {
             .node_mut(leader)
             .ok_or(ChangeError::NotLeader { leader: None })?;
         for message in start(node)? {
-            self.net.send(message.from, message.to, message.payload);
+            self.net
+                .send_cloned(message.from, message.to, message.payload);
         }
         Ok(())
     }
@@ -1593,7 +1596,8 @@ impl<S: Reopen> RaftCluster<S> {
             }
         }
         for message in outgoing {
-            self.net.send(message.from, message.to, message.payload);
+            self.net
+                .send_cloned(message.from, message.to, message.payload);
         }
         while let Some(message) = self.net.pop_ready() {
             if self.down.contains(&message.to) {
@@ -1603,7 +1607,7 @@ impl<S: Reopen> RaftCluster<S> {
                 continue;
             };
             for reply in node.handle(message).expect("storage") {
-                self.net.send(reply.from, reply.to, reply.payload);
+                self.net.send_cloned(reply.from, reply.to, reply.payload);
             }
         }
         self.net.advance(1);
