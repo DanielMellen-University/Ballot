@@ -7,6 +7,7 @@
 #   scripts/two-machine-demo.sh layout     print the cluster file
 #   scripts/two-machine-demo.sh start a    start the nodes that belong on machine A
 #   scripts/two-machine-demo.sh start b    start the nodes that belong on machine B
+#   scripts/two-machine-demo.sh check a   check machine A has its binaries and free ports
 #   scripts/two-machine-demo.sh stop       stop every node started from this checkout
 #   scripts/two-machine-demo.sh status     show each node and whether it answers
 #   scripts/two-machine-demo.sh kill N     kill node N hard, as if its machine lost power
@@ -224,6 +225,37 @@ cmd_restart() {
   start_node "$id"
 }
 
+# Checks that machine $1 is ready to start its nodes.
+cmd_check() {
+  local side="${1:?check needs a machine, a or b}" ok=0 id host port
+  [[ -x "$BALLOT_BIN/ballot-node" ]] || { echo "missing $BALLOT_BIN/ballot-node, run cargo build --release"; ok=1; }
+  [[ -x "$BALLOT_BIN/ballot-client" ]] || { echo "missing $BALLOT_BIN/ballot-client, run cargo build --release"; ok=1; }
+  write_cluster
+  case "$side" in
+    a | A) host="$BALLOT_HOST_A" ;;
+    *) host="$BALLOT_HOST_B" ;;
+  esac
+  if command -v hostname >/dev/null && hostname -I >/dev/null 2>&1; then
+    case " $(hostname -I) 127.0.0.1 " in
+      *" $host "*) ;;
+      *) echo "warning: this machine has no address $host (it has: $(hostname -I))" ;;
+    esac
+  fi
+  for id in $(nodes_on "$side"); do
+    port=$((BALLOT_BASE_PORT + id))
+    if node_running "$id"; then
+      echo "n$id is already running"
+    elif reachable "$host" "$port"; then
+      echo "port $port for n$id is already in use"
+      ok=1
+    else
+      echo "n$id can use port $port"
+    fi
+  done
+  [[ "$ok" == 0 ]] && echo "ready"
+  return "$ok"
+}
+
 main() {
   local command="${1:-}"
   shift || true
@@ -231,6 +263,7 @@ main() {
     layout) print_layout | sort -n ;;
     start) cmd_start "$@" ;;
     stop) cmd_stop ;;
+    check) cmd_check "$@" ;;
     status) cmd_status ;;
     kill) cmd_kill "$@" ;;
     restart) cmd_restart "$@" ;;
