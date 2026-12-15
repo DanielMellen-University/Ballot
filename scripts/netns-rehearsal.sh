@@ -17,8 +17,8 @@ root="$(dirname "$here")"
 
 if [[ "${1:-}" != inner ]]; then
   command -v ip >/dev/null || { echo "netns-rehearsal: the ip command is missing" >&2; exit 77; }
-  unshare -Urnm true 2>/dev/null || {
-    echo "netns-rehearsal: cannot make a user namespace here" >&2
+  unshare -Urnm bash -c 'mount -t tmpfs none /run && ip netns add probe' 2>/dev/null || {
+    echo "netns-rehearsal: cannot make network namespaces here" >&2
     exit 77
   }
   exec unshare -Urnm bash "${BASH_SOURCE[0]}" inner
