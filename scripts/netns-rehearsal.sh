@@ -106,4 +106,19 @@ echo "== restart n1"
 on_a restart 1
 wait_for_copy on_a 1 after kill
 echo "n1 caught up"
+
+echo "== pull the cable to B"
+ip netns exec mb ip link set vb down
+on_a put during cut >/dev/null
+[[ "$(on_a get during)" == cut ]] || fail "A lost its majority when B went away"
+if BALLOT_TIMEOUT_SECS=3 on_b put refused no >/dev/null 2>&1; then
+  fail "B accepted a write with no majority"
+fi
+echo "A's two nodes keep serving and B refuses writes"
+
+echo "== plug the cable back in"
+ip netns exec mb ip link set vb up
+wait_for_copy on_b 3 during cut
+wait_for_copy on_b 3 after kill
+echo "n3 caught up"
 echo PASS
