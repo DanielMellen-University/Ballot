@@ -136,6 +136,13 @@ pub mod build {
         }
     }
 
+    pub fn follower(n: u64, term: u64) -> NodeView {
+        NodeView {
+            term: Term::new(term),
+            ..view(n)
+        }
+    }
+
     pub fn leader(n: u64, term: u64) -> NodeView {
         NodeView {
             role: Role::Leader,
