@@ -73,6 +73,7 @@ impl Totals {
         t.joins += s.joins;
         t.leaves += s.leaves;
         t.compactions += s.compactions;
+        t.snapshots_installed += s.snapshots_installed;
     }
 }
 
@@ -102,7 +103,7 @@ pub fn run_suite<B: Backend>(suite: &Suite) -> Totals {
         }
     }
     println!(
-        "{}: seeds {}..{} kept every rule ({} runs, {} ticks, {} writes, {} crashes, {} partitions, {} joins, {} leaves, {} snapshots)",
+        "{}: seeds {}..{} kept every rule ({} runs, {} ticks, {} writes, {} crashes, {} partitions, {} joins, {} leaves, {} snapshots, {} installed)",
         suite.name,
         seeds.start,
         seeds.end,
@@ -114,6 +115,7 @@ pub fn run_suite<B: Backend>(suite: &Suite) -> Totals {
         totals.stats.joins,
         totals.stats.leaves,
         totals.stats.compactions,
+        totals.stats.snapshots_installed,
     );
     totals
 }

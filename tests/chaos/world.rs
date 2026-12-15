@@ -1,7 +1,7 @@
 //! One cluster under chaos: the faults a run can inject and the safety
 //! check after every tick.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 use ballot::{
@@ -110,6 +110,8 @@ pub struct Stats {
     pub joins: u64,
     pub leaves: u64,
     pub compactions: u64,
+    /// Snapshots a leader sent to a node that had fallen behind them.
+    pub snapshots_installed: u64,
 }
 
 pub struct World<B: Backend> {
@@ -125,6 +127,8 @@ pub struct World<B: Backend> {
     trace: VecDeque<String>,
     /// Set by a fault, so the next check reads every log.
     after_fault: bool,
+    /// Each node's snapshot index as of the last tick.
+    snapshot_at: BTreeMap<NodeId, LogIndex>,
     pub stats: Stats,
 }
 
@@ -142,6 +146,7 @@ impl<B: Backend> World<B> {
             wanting: Vec::new(),
             trace: VecDeque::new(),
             after_fault: false,
+            snapshot_at: BTreeMap::new(),
             stats: Stats::default(),
         }
     }
@@ -169,7 +174,20 @@ impl<B: Backend> World<B> {
         if self.stats.ticks.is_multiple_of(8) {
             self.retry_joins();
         }
+        self.count_installed_snapshots();
         self.check()
+    }
+
+    /// A snapshot index that rose without our own compaction came from the
+    /// leader.
+    fn count_installed_snapshots(&mut self) {
+        for node in self.cluster.nodes() {
+            let now = node.snapshot_index();
+            let before = self.snapshot_at.insert(node.id(), now);
+            if before.is_some_and(|b| now > b) {
+                self.stats.snapshots_installed += 1;
+            }
+        }
     }
 
     pub fn check(&mut self) -> Result<(), Failure> {
@@ -375,6 +393,7 @@ impl<B: Backend> World<B> {
             members: Vec::new(),
         };
         node.compact(snapshot).expect("compact an applied entry");
+        self.snapshot_at.insert(id, index);
         self.stats.compactions += 1;
     }
 }

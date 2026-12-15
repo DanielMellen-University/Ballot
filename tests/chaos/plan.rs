@@ -74,6 +74,11 @@ pub fn next_phase(rng: &mut Rng, cfg: &Config, s: &Situation) -> Phase {
             events.push(event);
         }
     }
+    if cfg.compaction && rng.chance(700) {
+        for _ in 0..2 {
+            events.push(Event::Compact(*rng.pick(s.ids)));
+        }
+    }
     Phase {
         events,
         ticks: 20 + rng.below(100),
@@ -114,7 +119,6 @@ fn fault(rng: &mut Rng, cfg: &Config, s: &Situation) -> Option<Event> {
         86..=91 if cfg.membership && s.members.len() > MIN_MEMBERS => {
             Some(Event::Leave(*rng.pick(s.members)))
         }
-        92..=99 if cfg.compaction => Some(Event::Compact(*rng.pick(s.ids))),
         _ => None,
     }
 }

@@ -31,3 +31,20 @@ fn memory_five() {
     assert!(totals.stats.crashes > 0 && totals.stats.partitions > 0);
     assert!(totals.stats.writes_accepted > 0);
 }
+
+pub const MEMORY_COMPACTION: Suite = Suite {
+    name: "memory_compaction",
+    seeds: 3000..3030,
+    config: || Config::new(3, 1500).with_compaction(),
+};
+
+#[test]
+fn memory_compaction() {
+    let totals = run_suite::<Memory>(&MEMORY_COMPACTION);
+    assert!(
+        totals.stats.compactions > 200,
+        "{}",
+        totals.stats.compactions
+    );
+    assert!(totals.stats.snapshots_installed > 5);
+}
