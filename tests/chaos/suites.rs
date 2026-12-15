@@ -18,3 +18,16 @@ fn memory_three() {
     assert!(totals.stats.crashes > 0 && totals.stats.partitions > 0);
     assert!(totals.stats.writes_accepted > 0);
 }
+
+pub const MEMORY_FIVE: Suite = Suite {
+    name: "memory_five",
+    seeds: 2000..2030,
+    config: || Config::new(5, 1500),
+};
+
+#[test]
+fn memory_five() {
+    let totals = run_suite::<Memory>(&MEMORY_FIVE);
+    assert!(totals.stats.crashes > 0 && totals.stats.partitions > 0);
+    assert!(totals.stats.writes_accepted > 0);
+}
