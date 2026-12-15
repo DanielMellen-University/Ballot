@@ -76,6 +76,11 @@ impl NodeView {
         }
     }
 
+    /// The last index this node has applied.
+    pub fn applied_to(&self) -> LogIndex {
+        LogIndex::new(self.snapshot_index.get() + self.applied.len() as u64)
+    }
+
     /// The last index in the log, or the snapshot's when the log is empty.
     pub fn last_index(&self) -> LogIndex {
         self.log.last().map_or(self.snapshot_index, |s| s.index)

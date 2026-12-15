@@ -12,5 +12,6 @@ mod checker;
 mod common;
 mod plan;
 mod rng;
+mod run;
 mod view;
 mod world;

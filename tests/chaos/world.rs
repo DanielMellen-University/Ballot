@@ -165,19 +165,38 @@ impl<B: Backend> World<B> {
     }
 
     pub fn check(&mut self) -> Result<(), Failure> {
-        let views: Vec<NodeView> = self
-            .cluster
+        let views = self.views();
+        self.checker.observe(&views).map_err(|v| self.failure(v))
+    }
+
+    /// Nodes that were added but are not members yet.
+    pub fn pending_joins(&self) -> usize {
+        self.wanting.len()
+    }
+
+    pub fn down(&self) -> Vec<NodeId> {
+        self.ids()
+            .into_iter()
+            .filter(|&n| self.cluster.is_down(n))
+            .collect()
+    }
+
+    pub fn views(&self) -> Vec<NodeView> {
+        self.cluster
             .nodes()
             .iter()
             .map(|n| NodeView::capture(n, !self.cluster.is_down(n.id())))
-            .collect();
-        self.checker.observe(&views).map_err(|violation| Failure {
+            .collect()
+    }
+
+    pub fn failure(&self, violation: Violation) -> Failure {
+        Failure {
             seed: self.seed,
             backend: B::NAME,
             tick: self.stats.ticks,
             violation,
             trace: self.trace.iter().cloned().collect(),
-        })
+        }
     }
 
     pub fn checker(&self) -> &Checker {
@@ -185,7 +204,9 @@ impl<B: Backend> World<B> {
     }
 
     pub fn apply(&mut self, event: Event) {
-        self.note(format!("{event:?}"));
+        if !matches!(event, Event::Write { .. }) {
+            self.note(format!("{event:?}"));
+        }
         match event {
             Event::Isolate(id) => {
                 let rest: Vec<NodeId> = self.ids().into_iter().filter(|&n| n != id).collect();
