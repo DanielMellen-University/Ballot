@@ -13,11 +13,11 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ballot::consensus::{Node, Role};
-use ballot::net::cli::{NODE_USAGE, NodeArgs, Peers, advertise_warning, parse_peers};
+use ballot::net::cli::{NODE_USAGE, NodeArgs, Peers, StorageKind, advertise_warning, parse_peers};
 use ballot::net::node::{Event, NetNode, NodeConfig};
 use ballot::net::transport::Transport;
 use ballot::raft::Raft;
-use ballot::storage::DiskStorage;
+use ballot::storage::{DiskStorage, Storage};
 use ballot::types::NodeId;
 
 fn main() -> ExitCode {
@@ -45,8 +45,8 @@ fn run(args: NodeArgs) -> Result<(), String> {
     io::stdout().flush().map_err(|err| err.to_string())?;
 
     let stop = Arc::new(AtomicBool::new(false));
-    let peers = match args.peers {
-        Peers::Listed(peers) => peers,
+    let peers = match &args.peers {
+        Peers::Listed(peers) => peers.clone(),
         Peers::Stdin => {
             let mut line = String::new();
             io::stdin()
@@ -89,8 +89,33 @@ fn run(args: NodeArgs) -> Result<(), String> {
         }
     }
 
-    let store = DiskStorage::open_with(&args.data_dir, args.durability)
-        .map_err(|err| format!("cannot open {}: {err}", args.data_dir.display()))?;
+    let opened = |err: ballot::storage::StorageError| {
+        format!("cannot open {}: {err}", args.data_dir.display())
+    };
+    match args.storage {
+        StorageKind::Disk => {
+            let store = DiskStorage::open_with(&args.data_dir, args.durability).map_err(opened)?;
+            serve(&args, store, transport, members, &stop)
+        }
+        #[cfg(feature = "bedrock")]
+        StorageKind::Bedrock => {
+            let store = ballot::storage::BedrockStorage::open_with(&args.data_dir, args.durability)
+                .map_err(opened)?;
+            serve(&args, store, transport, members, &stop)
+        }
+        #[cfg(not(feature = "bedrock"))]
+        StorageKind::Bedrock => Err("this build has no Bedrock storage".into()),
+    }
+}
+
+/// Runs the node on `store` until `stop` is set.
+fn serve<S: Storage>(
+    args: &NodeArgs,
+    store: S,
+    transport: Transport,
+    members: BTreeSet<NodeId>,
+    stop: &AtomicBool,
+) -> Result<(), String> {
     let node = Node::open(args.id, store).map_err(|err| err.to_string())?;
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -102,7 +127,7 @@ fn run(args: NodeArgs) -> Result<(), String> {
         ..NodeConfig::default()
     };
     let mut node = NetNode::new(raft, transport, config).map_err(|err| err.to_string())?;
-    node.run(&stop, print_event).map_err(|err| err.to_string())
+    node.run(stop, print_event).map_err(|err| err.to_string())
 }
 
 fn print_event(event: Event) {

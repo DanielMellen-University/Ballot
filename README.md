@@ -169,6 +169,20 @@ A restarted node keeps its term, vote, snapshot and log, loads its KV store
 from the snapshot, then relearns the commit index from the leader and
 replays the committed entries after the snapshot.
 
+### Bedrock storage
+
+`ballot::storage::BedrockStorage` keeps the same state in [Bedrock](https://github.com/DanielMellen-University/Bedrock)'s raft log, one checksummed journal per node. It is behind the `bedrock` feature, so a default build still has no dependencies:
+
+```sh
+cargo test --features bedrock
+cargo build --release --features bedrock
+target/release/ballot-node --storage bedrock --id 1 --cluster cluster.conf --data-dir /var/lib/ballot/n1
+```
+
+The feature pulls Bedrock 1.0.0 as a Git dependency pinned to its `v1.0.0` tag. Each log entry goes into Bedrock as an opaque payload that carries Ballot's own entry encoding, so membership changes and client sessions in the log need nothing from Bedrock. Snapshots keep their member list. Bedrock holds the log in memory and has no file lock, so one process should own a data directory at a time.
+
+The election, replication, membership, snapshot, read-index and key-value tests have copies that run on Bedrock-backed nodes (`tests/bedrock_*.rs`), `tests/storage.rs` runs the storage suite on it, and `tests/bedrock_recovery.rs` covers torn, damaged and failed writes. Run them with `cargo test --features bedrock`.
+
 `tests/disk.rs` checks reopening, torn and damaged files, and a crash
 between saving a snapshot and trimming the log. `tests/restart.rs` crashes
 leaders, followers, majorities and whole clusters on disk, checking after
@@ -233,7 +247,8 @@ target/release/ballot-client --nodes $PEERS local-get 2 color
 target/release/ballot-client --nodes $PEERS del color
 ```
 
-Each node keeps its state in `--data-dir` with `DiskStorage`, so stopping a
+Each node keeps its state in `--data-dir` with `DiskStorage` (or Bedrock, with
+`--storage bedrock` on a build made with `--features bedrock`), so stopping a
 node and starting it again with the same arguments picks up where it left
 off. A node prints its role and term as they change, for example `role leader
 term 1 leader n1`.

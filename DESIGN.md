@@ -49,13 +49,14 @@ These decisions only change if Daniel changes them. The order of backlog items c
 9. **Networks.**
    - Simulated network: one process passes messages between nodes and can drop, delay and reorder them or split the cluster into partitions, using a fixed random seed. The same seed replays the same message order every run, so a failure can be reproduced exactly.
    - Real TCP: the same messages over TCP sockets, for running nodes on Ghost and battlestation.
-10. **Storage.** A storage trait covers the log, saved term and vote, snapshots and KV data. It has an in-memory stand-in and a file-based backend, and Bedrock is plugged in later.
+10. **Storage.** A storage trait covers the log, saved term and vote, snapshots and KV data. It has an in-memory stand-in, a file-based backend and a Bedrock backend.
    - `Storage` in `src/storage` is the only way node code touches saved data. It has four groups of calls: the hard state (term and vote), the log (append, read, look up a term, cut off a tail), the snapshot (save and load) and the KV data (get, put, delete, list, replace).
    - The log starts at index 1. Index 0 has term 0, and the last index a snapshot covers keeps the snapshot's term, so the entry before any batch a leader sends always has a known term.
    - Appends must follow the last entry with no gaps, and terms in the log never go down. Bad input is rejected before anything changes.
    - Saving a snapshot drops the entries it covers. If the log has the snapshot's last entry with the same term, the entries after it stay; otherwise the whole log is cleared, because it no longer agrees with the snapshot.
-   - `MemStorage` keeps all of this in memory. The tests in `tests/storage.rs` only call the trait, so the Bedrock backend can run the same checks by adding one line.
+   - `MemStorage` keeps all of this in memory. The tests in `tests/storage.rs` only call the trait, so every backend runs the same checks by adding one line.
    - `DiskStorage` keeps the same data in files in one directory per node: `state` (term and vote), `log`, `snapshot` and `kv`. Each file is a list of records, and each record carries its length and a CRC-32 checksum.
+   - `BedrockStorage` is the same trait on Bedrock's raft store, behind the `bedrock` feature. Hard state, snapshots with their member lists and KV data map straight onto Bedrock's calls. Each log entry is stored with its index and term and its full Ballot encoding as the payload, and a read checks the payload agrees with the index and term. Bedrock's errors map one to one onto `StorageError`.
    - The term and vote, the snapshot and any rewritten file go to a temporary file that is then renamed over the old one, so a crash leaves the old file or the new one and never half of each. Log entries and KV changes are appended. Writes are synced to disk before the call returns.
    - A crash during an append can leave a short or damaged last record. Opening the store drops it, because that entry was never acknowledged. A bad record anywhere before the last one can't come from a crash, so opening reports the file as corrupt instead of guessing.
    - Saving a snapshot renames the snapshot file in before rewriting the log. If a crash lands between the two, opening the store sees a snapshot ahead of the log and trims the log again.
@@ -63,7 +64,7 @@ These decisions only change if Daniel changes them. The order of backlog items c
 ## Dependencies
 
 - Starts on the in-memory stand-in, so it does not wait for Bedrock.
-- The Bedrock storage backend (backlog item 14) needs Bedrock's storage API (Bedrock backlog item 19).
+- The Bedrock storage backend (backlog item 14) uses Bedrock's raft log (Bedrock backlog item 19, released in 1.0.0). It is optional, so Ballot has no dependencies unless the `bedrock` feature is on.
 
 ## Concepts to understand
 
