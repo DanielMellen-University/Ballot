@@ -23,6 +23,7 @@ pub mod kv;
 pub mod log;
 pub mod net;
 pub mod raft;
+pub mod scenario;
 pub mod sim_network;
 pub mod storage;
 pub mod types;
