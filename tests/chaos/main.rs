@@ -12,3 +12,4 @@ mod checker;
 mod common;
 mod rng;
 mod view;
+mod world;
