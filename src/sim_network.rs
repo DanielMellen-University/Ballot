@@ -25,6 +25,7 @@ pub struct SimNetwork<T> {
     tick: u64,
     rng: u64,
     drop_per_thousand: u16,
+    duplicate_per_thousand: u16,
     delay_ticks: u32,
     jitter_ticks: u32,
     reorder_same_tick: bool,
@@ -46,6 +47,7 @@ impl<T> SimNetwork<T> {
             tick: 0,
             rng: seed,
             drop_per_thousand: 0,
+            duplicate_per_thousand: 0,
             delay_ticks: 0,
             jitter_ticks: 0,
             reorder_same_tick: false,
@@ -70,6 +72,16 @@ impl<T> SimNetwork<T> {
             return false;
         }
         self.drop_per_thousand = rate;
+        true
+    }
+
+    /// Set how often [`SimNetwork::send_cloned`] delivers a message twice, from
+    /// 0 to 1000 (inclusive). Rejects other values.
+    pub fn set_duplicate_per_thousand(&mut self, rate: u16) -> bool {
+        if rate > 1000 {
+            return false;
+        }
+        self.duplicate_per_thousand = rate;
         true
     }
 
@@ -174,6 +186,23 @@ impl<T> SimNetwork<T> {
                 return Some(message);
             }
         }
+    }
+}
+
+impl<T: Clone> SimNetwork<T> {
+    /// Like [`SimNetwork::send`], and with the duplicate rate set, sometimes
+    /// sends a second copy that is dropped, delayed and ordered on its own.
+    /// With the rate at zero this is exactly `send` and draws no extra
+    /// random numbers, so seeded runs that never duplicate are unchanged.
+    pub fn send_cloned(&mut self, from: NodeId, to: NodeId, payload: T) -> SendOutcome {
+        let twice = self.duplicate_per_thousand != 0
+            && self.random() % 1000 < u64::from(self.duplicate_per_thousand);
+        let copy = twice.then(|| payload.clone());
+        let outcome = self.send(from, to, payload);
+        if let Some(copy) = copy {
+            self.send(from, to, copy);
+        }
+        outcome
     }
 }
 
@@ -290,5 +319,41 @@ mod tests {
         assert_eq!(message.payload, "first");
         assert_eq!(net.pop_ready().unwrap().payload, "second");
         assert!(net.pop_ready().is_none());
+    }
+
+    #[test]
+    fn a_duplicate_rate_of_one_thousand_delivers_everything_twice() {
+        let mut net = SimNetwork::default();
+        assert!(net.set_duplicate_per_thousand(1000));
+        net.send_cloned(node(1), node(2), 7);
+        assert_eq!(net.pop_ready().unwrap().payload, 7);
+        assert_eq!(net.pop_ready().unwrap().payload, 7);
+        assert!(net.pop_ready().is_none());
+        assert!(!net.set_duplicate_per_thousand(1001));
+    }
+
+    #[test]
+    fn with_no_duplicates_send_cloned_matches_send() {
+        let mut a = SimNetwork::new(5);
+        let mut b = SimNetwork::new(5);
+        for net in [&mut a, &mut b] {
+            net.set_drop_per_thousand(300);
+            net.set_delay_range(0, 4);
+            net.set_reorder_same_tick(true);
+        }
+        let mut seen = (Vec::new(), Vec::new());
+        for n in 0..200u32 {
+            a.send(node(1), node(2), n);
+            b.send_cloned(node(1), node(2), n);
+            a.advance(1);
+            b.advance(1);
+            while let Some(m) = a.pop_ready() {
+                seen.0.push(m.payload);
+            }
+            while let Some(m) = b.pop_ready() {
+                seen.1.push(m.payload);
+            }
+        }
+        assert_eq!(seen.0, seen.1);
     }
 }
