@@ -49,6 +49,9 @@ struct Committed {
     term: Term,
     digest: Option<u64>,
     seen_by: NodeId,
+    /// The highest term any node was in when the entry was first seen
+    /// committed. It was committed in this term or an earlier one.
+    bound: Term,
 }
 
 impl Checker {
@@ -58,6 +61,7 @@ impl Checker {
             log_shape(v)?;
         }
         log_matching(views)?;
+        self.leader_completeness(views)?;
         self.state_machine_safety(views)?;
         self.term_monotonicity(views)?;
         self.vote_stability(views)?;
@@ -69,15 +73,59 @@ impl Checker {
         &self.leaders
     }
 
+    /// Leader completeness: a new leader holds every entry that was
+    /// committed in an earlier term. Only entries seen committed while every
+    /// node was still below the leader's term are held to this, because
+    /// anything newer might have been committed by the leader itself.
+    fn leader_completeness(&self, views: &[NodeView]) -> Result<(), Violation> {
+        for v in views.iter().filter(|v| v.role == Role::Leader) {
+            if self.leaders.contains_key(&v.term) {
+                continue;
+            }
+            for (&index, c) in self.committed.iter().filter(|(_, c)| c.bound < v.term) {
+                let have = v.term_at(index);
+                let folded = index < v.snapshot_index;
+                if folded {
+                    continue;
+                }
+                if have != Some(c.term) {
+                    return violation(
+                        "leader completeness",
+                        format!(
+                            "{} leads term {} without index {index} (term {}, committed by {}), it has {}",
+                            v.id,
+                            v.term,
+                            c.term,
+                            c.seen_by,
+                            have.map_or("nothing".to_string(), |t| format!("term {t}")),
+                        ),
+                    );
+                }
+                let digest = v.slot(index).map(|s| s.digest);
+                if matches!((c.digest, digest), (Some(a), Some(b)) if a != b) {
+                    return violation(
+                        "leader completeness",
+                        format!(
+                            "{} leads term {} with another command at index {index}",
+                            v.id, v.term
+                        ),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// State machine safety: once an entry is committed at an index, no
     /// node ever commits or applies a different one there.
     fn state_machine_safety(&mut self, views: &[NodeView]) -> Result<(), Violation> {
+        let bound = views.iter().map(|v| v.term).max().unwrap_or_default();
         for v in views {
             if v.snapshot_index != LogIndex::ZERO {
-                self.commit(v.id, v.snapshot_index, v.snapshot_term, None)?;
+                self.commit(v.id, v.snapshot_index, v.snapshot_term, None, bound)?;
             }
             for s in v.committed().chain(&v.applied) {
-                self.commit(v.id, s.index, s.term, Some(s.digest))?;
+                self.commit(v.id, s.index, s.term, Some(s.digest), bound)?;
             }
             let applied = v.applied.len() as u64;
             if v.snapshot_index.get() + applied > v.commit.get() {
@@ -96,11 +144,13 @@ impl Checker {
         index: LogIndex,
         term: Term,
         digest: Option<u64>,
+        bound: Term,
     ) -> Result<(), Violation> {
         let seen = self.committed.entry(index).or_insert(Committed {
             term,
             digest,
             seen_by: node,
+            bound,
         });
         let digests_differ = matches!((seen.digest, digest), (Some(a), Some(b)) if a != b);
         if seen.term != term || digests_differ {
@@ -481,5 +531,55 @@ mod tests {
         ahead.applied = ahead.log.clone();
         let err = Checker::default().observe(&[ahead]).unwrap_err();
         assert!(err.detail.contains("applied past its commit"), "{err}");
+    }
+
+    #[test]
+    fn a_new_leader_with_every_earlier_commit_is_fine() {
+        let mut c = Checker::default();
+        let old = committing(with_log(leader(1, 1), &[(1, 1), (1, 2)]), 2);
+        c.observe(&[old.clone(), follower(2, 1)]).unwrap();
+        let mut next = with_log(leader(2, 2), &[(1, 1), (1, 2), (2, 3)]);
+        next.commit = ballot::types::LogIndex::new(2);
+        c.observe(&[follower(1, 2), next]).unwrap();
+    }
+
+    #[test]
+    fn a_new_leader_missing_a_committed_entry_is_caught() {
+        let mut c = Checker::default();
+        let old = committing(with_log(leader(1, 1), &[(1, 1), (1, 2)]), 2);
+        c.observe(&[old, follower(2, 1)]).unwrap();
+        let err = c
+            .observe(&[follower(1, 2), with_log(leader(2, 2), &[(1, 1)])])
+            .unwrap_err();
+        assert_eq!(err.rule, "leader completeness");
+        assert!(err.detail.contains("without index 2"), "{err}");
+    }
+
+    #[test]
+    fn a_new_leader_with_a_different_entry_or_a_snapshot_is_checked_too() {
+        let mut c = Checker::default();
+        let old = committing(with_log(leader(1, 1), &[(1, 1), (1, 2)]), 2);
+        c.observe(&[old, follower(2, 1)]).unwrap();
+        let wrong = with_log(leader(2, 2), &[(1, 1), (2, 9)]);
+        assert_eq!(c.observe(&[wrong]).unwrap_err().rule, "leader completeness");
+
+        let mut folded = leader(3, 3);
+        folded.snapshot_index = ballot::types::LogIndex::new(2);
+        folded.snapshot_term = Term::new(1);
+        folded.commit = folded.snapshot_index;
+        c.observe(&[folded]).unwrap();
+        let mut bad = leader(4, 4);
+        bad.snapshot_index = ballot::types::LogIndex::new(2);
+        bad.snapshot_term = Term::new(3);
+        bad.commit = bad.snapshot_index;
+        assert!(c.observe(&[bad]).is_err());
+    }
+
+    #[test]
+    fn entries_committed_while_the_leaders_term_was_current_are_skipped() {
+        let mut c = Checker::default();
+        c.observe(&[committing(with_log(follower(1, 2), &[(2, 1)]), 1)])
+            .unwrap();
+        c.observe(&[follower(1, 2), leader(2, 2)]).unwrap();
     }
 }
