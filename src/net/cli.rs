@@ -92,6 +92,26 @@ pub fn parse_cluster(text: &str) -> Result<BTreeMap<NodeId, SocketAddr>, String>
     Ok(peers)
 }
 
+/// A warning when other nodes would dial a port this node does not listen on,
+/// or an address that is only this machine while the others are not.
+pub fn advertise_warning(bound: SocketAddr, advertised: SocketAddr) -> Option<String> {
+    if bound.port() != advertised.port() {
+        return Some(format!(
+            "listening on port {} but the peer list tells the others to dial port {}",
+            bound.port(),
+            advertised.port()
+        ));
+    }
+    if !bound.ip().is_unspecified() && bound.ip() != advertised.ip() {
+        return Some(format!(
+            "listening on {} but the peer list tells the others to dial {}",
+            bound.ip(),
+            advertised.ip()
+        ));
+    }
+    None
+}
+
 fn read_cluster(path: &str) -> Result<BTreeMap<NodeId, SocketAddr>, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|err| format!("cannot read the cluster file {path}: {err}"))?;
@@ -326,6 +346,23 @@ mod tests {
         assert_eq!(parsed.listen.to_string(), "0.0.0.0:7002");
         let err = NodeArgs::parse(args("--id 1 --data-dir d --peers-stdin")).unwrap_err();
         assert!(err.contains("--listen is required"));
+    }
+
+    #[test]
+    fn a_mismatch_between_bound_and_advertised_addresses_is_reported() {
+        let addr = |text: &str| text.parse::<SocketAddr>().unwrap();
+        assert_eq!(
+            advertise_warning(addr("0.0.0.0:7001"), addr("10.0.0.1:7001")),
+            None
+        );
+        assert_eq!(
+            advertise_warning(addr("10.0.0.1:7001"), addr("10.0.0.1:7001")),
+            None
+        );
+        let port = advertise_warning(addr("0.0.0.0:7001"), addr("10.0.0.1:7002")).unwrap();
+        assert!(port.contains("7001") && port.contains("7002"));
+        let ip = advertise_warning(addr("127.0.0.1:7001"), addr("10.0.0.1:7001")).unwrap();
+        assert!(ip.contains("127.0.0.1") && ip.contains("10.0.0.1"));
     }
 
     #[test]
