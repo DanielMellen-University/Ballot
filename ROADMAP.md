@@ -1,6 +1,6 @@
 # Ballot roadmap
 
-## M1. Election and replication
+## M1. Election and replication (done)
 
 Storage trait, simulated network, roles and terms, leader election, log replication, KV commands.
 
