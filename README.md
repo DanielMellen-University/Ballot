@@ -262,8 +262,7 @@ or block links in either direction. Partition changes affect messages sent
 or polled while their link is blocked. Pending messages on a blocked link
 are dropped when polled; healing it does not replay messages already lost.
 
-This transport uses no sockets, threads or wall clock. Raft timers,
-elections and TCP are separate work.
+This transport uses no sockets, threads or wall clock.
 
 ### Log replication
 
