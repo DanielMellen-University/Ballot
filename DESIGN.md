@@ -1,6 +1,6 @@
 # Ballot design
 
-This doc explains what Ballot is, the decisions that are locked, and the ideas you need to understand to follow the code.
+This doc explains what Ballot is, the main design decisions, and the ideas behind the code.
 
 ## What it is
 
@@ -8,7 +8,7 @@ Ballot runs several copies of a key-value store on different machines. The copie
 
 It covers the full Raft scope: leader election, log replication, snapshots, adding and removing nodes while the cluster runs, and reads that are always up to date.
 
-## Locked decisions
+## Design decisions
 
 | Decision | Choice |
 | --- | --- |
@@ -62,8 +62,8 @@ It covers the full Raft scope: leader election, log replication, snapshots, addi
 
 ## Dependencies
 
-- Starts on the in-memory stand-in, so it does not wait for Bedrock.
-- The Bedrock storage backend (backlog item 14) uses Bedrock's raft log (Bedrock backlog item 19, released in 1.0.0). It is optional, so Ballot has no dependencies unless the `bedrock` feature is on.
+- The default build uses only the Rust standard library.
+- The optional `bedrock` feature uses Bedrock's raft log, pinned to Bedrock's `v1.0.0` tag and fetched from GitHub.
 
 ## Concepts to understand
 
