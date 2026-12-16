@@ -48,7 +48,7 @@ These decisions only change if Daniel changes them. The order of backlog items c
    - A removed node may never hear that it was removed and keep campaigning. A node that heard from a leader less than one minimum election timeout ago ignores vote requests, and a leader ignores them while it leads, so the stray node cannot depose a working leader.
 9. **Networks.**
    - Simulated network: one process passes messages between nodes and can drop, delay and reorder them or split the cluster into partitions, using a fixed random seed. The same seed replays the same message order every run, so a failure can be reproduced exactly.
-   - Real TCP: the same messages over TCP sockets, for running nodes on Ghost and battlestation.
+   - Real TCP: the same messages over TCP sockets, for running nodes as separate processes, on one machine or across machines.
 10. **Storage.** A storage trait covers the log, saved term and vote, snapshots and KV data. It has an in-memory stand-in, a file-based backend and a Bedrock backend.
    - `Storage` in `src/storage` is the only way node code touches saved data. It has four groups of calls: the hard state (term and vote), the log (append, read, look up a term, cut off a tail), the snapshot (save and load) and the KV data (get, put, delete, list, replace).
    - The log starts at index 1. Index 0 has term 0, and the last index a snapshot covers keeps the snapshot's term, so the entry before any batch a leader sends always has a known term.
