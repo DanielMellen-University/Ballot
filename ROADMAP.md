@@ -6,7 +6,7 @@ Storage trait, simulated network, roles and terms, leader election, log replicat
 
 Done when a 3-node simulated cluster elects one leader and replicates writes.
 
-## M2. Full Raft scope
+## M2. Full Raft scope (done)
 
 Persistence, snapshots, linearizable reads, membership changes.
 
