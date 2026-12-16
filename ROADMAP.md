@@ -12,7 +12,7 @@ Persistence, snapshots, linearizable reads, membership changes.
 
 Done when the full Raft scope passes seeded failure tests.
 
-## M3. Real network and Bedrock storage
+## M3. Real network and Bedrock storage (done)
 
 Real TCP, two-machine demo, Bedrock storage.
 
