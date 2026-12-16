@@ -194,7 +194,7 @@ scripts/two-machine-demo.sh local
 scripts/netns-rehearsal.sh
 ```
 
-`local` puts the two sides on 127.0.0.1 and 127.0.0.2. `netns-rehearsal.sh` gives each side its own Linux network namespace joined by a virtual cable. Both end in `PASS` and run as part of `cargo test`. The demo has been run this way, on one machine. It has not yet been run live across two separate machines.
+`local` puts the two sides on 127.0.0.1 and 127.0.0.2. `netns-rehearsal.sh` gives each side its own Linux network namespace joined by a virtual cable. Both end in `PASS` and run as part of `cargo test`. On December 15, 2026, the demo passed on two virtual machines running on one host, at commit f90a1c97. A write on the first VM was read on the second, and killing a node left a majority serving.
 
 ## Bedrock storage
 
