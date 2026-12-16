@@ -18,7 +18,7 @@ It is written in stable Rust with no dependencies by default. An optional featur
 
 ## Requirements
 
-- A stable Rust toolchain (edition 2024).
+- Rust 1.88 or newer. Ballot uses let chains, which need 1.88.
 - `bash` and the usual system tools for the demo scripts.
 - For the Bedrock feature, network access to fetch Bedrock from GitHub on the first build.
 
