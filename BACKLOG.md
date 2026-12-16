@@ -1,6 +1,6 @@
 # Ballot backlog
 
-Items are ranked from highest priority. Pick the lowest-numbered open item, one item per PR. Each PR is made of small working commits and is merged with a normal merge, never a squash.
+Items are ranked from highest priority. All 16 items are done.
 
 1. **Repo setup and design doc (done).** Cargo project, CI and this plain-English Raft design doc. Done when CI is green and the design doc explains terms, votes and the log.
 2. **Storage trait and in-memory stand-in (done).** Trait for the log, saved term and vote, snapshots and KV data. Done when tests use only the trait, backed by memory.
