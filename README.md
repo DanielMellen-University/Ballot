@@ -24,6 +24,8 @@ It is written in stable Rust with no dependencies by default. An optional featur
 
 ## Build and test
 
+Get Ballot from its Git repository:
+
 ```sh
 git clone https://github.com/DanielMellen-University/Ballot.git
 cd Ballot
@@ -226,6 +228,17 @@ The default suites take about 15 seconds in a debug build. A longer run over fre
 ```sh
 cargo test --release --features bedrock --test chaos -- --ignored --nocapture
 ```
+
+## Use Ballot as a library
+
+To use Ballot from another Rust program, add it as a Git dependency:
+
+```toml
+[dependencies]
+ballot = { git = "https://github.com/DanielMellen-University/Ballot" }
+```
+
+The library exposes the Raft node, the key-value store, the storage backends and the simulated network. The [module list](#how-it-works) below describes each one.
 
 ## Known limits
 
