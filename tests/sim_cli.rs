@@ -129,6 +129,7 @@ fn the_readme_covers_what_a_new_reader_needs() {
     }
     assert!(readme.contains("docs/two-machine-demo.md"));
     assert!(readme.contains("cargo run --release --bin ballot-sim"));
-    assert!(readme.contains("not yet been run live across two separate machines"));
+    assert!(readme.contains("the demo passed on two virtual machines"));
+    assert!(!readme.contains("not yet been run live across two separate machines"));
     assert!(!readme.contains('\u{2014}'), "README has an em dash");
 }
