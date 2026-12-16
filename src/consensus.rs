@@ -1,4 +1,4 @@
-//! Role and term transitions shared by future Raft message handlers.
+//! Role and term transitions used by the Raft node.
 
 use crate::{
     storage::{HardState, Storage, StorageError},
