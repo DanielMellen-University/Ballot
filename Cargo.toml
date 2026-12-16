@@ -2,7 +2,7 @@
 name = "ballot"
 version = "1.0.0"
 edition = "2024"
-description = "A distributed key-value store in Rust that uses the Raft consensus algorithm"
+description = "A distributed key-value store in Rust built on the Raft consensus algorithm"
 license = "MIT"
 publish = false
 repository = "https://github.com/DanielMellen-University/Ballot"
