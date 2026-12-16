@@ -1,7 +1,5 @@
 # Ballot roadmap
 
-Pace: as fast as possible while keeping quality checked.
-
 ## M1. Election and replication
 
 Storage trait, simulated network, roles and terms, leader election, log replication, KV commands.
