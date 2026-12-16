@@ -17,6 +17,7 @@ include = [
     "scripts/**",
     "README.md",
     "LICENSE",
+    "CHANGELOG.md",
     "DESIGN.md",
     "ROADMAP.md",
     "BACKLOG.md",
