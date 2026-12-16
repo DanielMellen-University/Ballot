@@ -510,6 +510,8 @@ write and reads it on the other nodes. It also kills the leader, checks the
 others elect a new one and keep accepting writes, and restarts the old leader
 from its data directory.
 
+Release history is in [CHANGELOG.md](CHANGELOG.md).
+
 ## License
 
 MIT
