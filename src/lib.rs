@@ -15,7 +15,8 @@
 //!   Raft across real processes.
 //! - [`sim_network`] is the seeded in-process network the tests run on.
 //!
-//! See `DESIGN.md`, `ROADMAP.md` and `BACKLOG.md` for the plan.
+//! See `DESIGN.md` for the design decisions, `ROADMAP.md` for the milestones
+//! and `CHANGELOG.md` for the release history.
 
 pub mod consensus;
 pub mod election;
