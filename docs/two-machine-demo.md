@@ -234,8 +234,9 @@ cable to machine B and plugs it back in. It needs no root, and exits with 77
 where the system does not allow unprivileged namespaces. Both run as part of
 `cargo test`.
 
-The demo has been rehearsed this way, on one machine. A live run across two
-separate machines has not been done yet.
+On December 15, 2026, the demo passed on two virtual machines running on one
+host, at commit f90a1c97. A write on the first VM was read on the second, and
+killing a node left a majority serving.
 
 ## When it does not work
 

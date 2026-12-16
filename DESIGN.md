@@ -1,6 +1,6 @@
 # Ballot design
 
-This doc explains what Ballot is, the decisions that are locked, and the ideas you need to understand to follow the code.
+This doc explains what Ballot is, the main design decisions, and the ideas behind the code.
 
 ## What it is
 
@@ -8,16 +8,15 @@ Ballot runs several copies of a key-value store on different machines. The copie
 
 It covers the full Raft scope: leader election, log replication, snapshots, adding and removing nodes while the cluster runs, and reads that are always up to date.
 
-## Locked decisions
+## Design decisions
 
 | Decision | Choice |
 | --- | --- |
 | Language | Rust |
 | Network | Deterministic simulated network for tests (seeded drop, delay, reorder) plus real TCP for demos |
-| Storage | Bedrock behind a storage trait; starts on an in-memory stand-in |
+| Storage | Storage trait with in-memory, disk and optional Bedrock backends |
 | Scope | Leader election, log replication, snapshots, membership changes, linearizable reads |
 
-These decisions only change if Daniel changes them. The order of backlog items can change.
 
 ## How it works
 
@@ -48,7 +47,7 @@ These decisions only change if Daniel changes them. The order of backlog items c
    - A removed node may never hear that it was removed and keep campaigning. A node that heard from a leader less than one minimum election timeout ago ignores vote requests, and a leader ignores them while it leads, so the stray node cannot depose a working leader.
 9. **Networks.**
    - Simulated network: one process passes messages between nodes and can drop, delay and reorder them or split the cluster into partitions, using a fixed random seed. The same seed replays the same message order every run, so a failure can be reproduced exactly.
-   - Real TCP: the same messages over TCP sockets, for running nodes on Ghost and battlestation.
+   - Real TCP: the same messages over TCP sockets, for running nodes as separate processes, on one machine or across machines.
 10. **Storage.** A storage trait covers the log, saved term and vote, snapshots and KV data. It has an in-memory stand-in, a file-based backend and a Bedrock backend.
    - `Storage` in `src/storage` is the only way node code touches saved data. It has four groups of calls: the hard state (term and vote), the log (append, read, look up a term, cut off a tail), the snapshot (save and load) and the KV data (get, put, delete, list, replace).
    - The log starts at index 1. Index 0 has term 0, and the last index a snapshot covers keeps the snapshot's term, so the entry before any batch a leader sends always has a known term.
@@ -63,8 +62,8 @@ These decisions only change if Daniel changes them. The order of backlog items c
 
 ## Dependencies
 
-- Starts on the in-memory stand-in, so it does not wait for Bedrock.
-- The Bedrock storage backend (backlog item 14) uses Bedrock's raft log (Bedrock backlog item 19, released in 1.0.0). It is optional, so Ballot has no dependencies unless the `bedrock` feature is on.
+- The default build uses only the Rust standard library.
+- The optional `bedrock` feature uses Bedrock's raft log, pinned to Bedrock's `v1.0.0` tag and fetched from GitHub.
 
 ## Concepts to understand
 
@@ -78,4 +77,4 @@ These decisions only change if Daniel changes them. The order of backlog items c
 
 - Raft bugs are subtle and show up only under failures. The seeded simulator and safety checks are the main defense.
 - Membership changes are the hardest part of the full scope. Keep to one node at a time.
-- Two machines over real TCP adds firewall and address setup. Test TCP on one machine first.
+- Two machines over real TCP adds firewall and address setup.

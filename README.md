@@ -18,11 +18,13 @@ It is written in stable Rust with no dependencies by default. An optional featur
 
 ## Requirements
 
-- A stable Rust toolchain (edition 2024).
+- Rust 1.88 or newer. Ballot uses let chains, which need 1.88.
 - `bash` and the usual system tools for the demo scripts.
 - For the Bedrock feature, network access to fetch Bedrock from GitHub on the first build.
 
 ## Build and test
+
+Get Ballot from its Git repository:
 
 ```sh
 git clone https://github.com/DanielMellen-University/Ballot.git
@@ -194,7 +196,7 @@ scripts/two-machine-demo.sh local
 scripts/netns-rehearsal.sh
 ```
 
-`local` puts the two sides on 127.0.0.1 and 127.0.0.2. `netns-rehearsal.sh` gives each side its own Linux network namespace joined by a virtual cable. Both end in `PASS` and run as part of `cargo test`. The demo has been run this way, on one machine. It has not yet been run live across two separate machines.
+`local` puts the two sides on 127.0.0.1 and 127.0.0.2. `netns-rehearsal.sh` gives each side its own Linux network namespace joined by a virtual cable. Both end in `PASS` and run as part of `cargo test`. On December 15, 2026, the demo passed on two virtual machines running on one host, at commit f90a1c97. A write on the first VM was read on the second, and killing a node left a majority serving.
 
 ## Bedrock storage
 
@@ -206,7 +208,9 @@ cargo build --release --features bedrock
 target/release/ballot-node --storage bedrock --id 1 --peers $PEERS --data-dir /var/lib/ballot/n1
 ```
 
-The feature pulls Bedrock 1.0.0 as a Git dependency pinned to its `v1.0.0` tag. Copies of the election, replication, membership, snapshot, read-index and key-value tests run on Bedrock-backed nodes (`tests/bedrock_*.rs`). Bedrock holds the log in memory and has no file lock, so one process should own a data directory at a time.
+The feature pulls Bedrock 1.0.0 as a Git dependency pinned to its `v1.0.0` tag. Each log entry goes into Bedrock as an opaque payload that carries Ballot's own entry encoding, so membership changes and client sessions in the log need nothing from Bedrock. Snapshots keep their member list. Bedrock holds the log in memory and has no file lock, so one process should own a data directory at a time.
+
+The election, replication, membership, snapshot, read-index and key-value tests have copies that run on Bedrock-backed nodes (`tests/bedrock_*.rs`), `tests/storage.rs` runs the storage suite on it, and `tests/bedrock_recovery.rs` covers torn, damaged and failed writes.
 
 ## Chaos tests
 
@@ -225,9 +229,19 @@ The default suites take about 15 seconds in a debug build. A longer run over fre
 cargo test --release --features bedrock --test chaos -- --ignored --nocapture
 ```
 
+## Use Ballot as a library
+
+To use Ballot from another Rust program, add it as a Git dependency:
+
+```toml
+[dependencies]
+ballot = { git = "https://github.com/DanielMellen-University/Ballot" }
+```
+
+The library exposes the Raft node, the key-value store, the storage backends and the simulated network. The [module list](#how-it-works) below describes each one.
+
 ## Known limits
 
-- The two-machine demo has been rehearsed on one machine only, on loopback and in network namespaces. It has not yet been run live across two separate machines.
 - The member list of a TCP cluster is fixed by `--peers` or `--cluster` when the cluster first starts. Adding and removing members works in the simulator, but is not wired up over the network.
 - There is no authentication or encryption. Run nodes on a trusted network.
 - Keys and values are text on the command line. The store itself handles arbitrary bytes.
@@ -261,8 +275,7 @@ or block links in either direction. Partition changes affect messages sent
 or polled while their link is blocked. Pending messages on a blocked link
 are dropped when polled; healing it does not replay messages already lost.
 
-This transport uses no sockets, threads or wall clock. Raft timers,
-elections and TCP are separate work.
+This transport uses no sockets, threads or wall clock.
 
 ### Log replication
 
@@ -390,20 +403,6 @@ A restarted node keeps its term, vote, snapshot and log, loads its KV store
 from the snapshot, then relearns the commit index from the leader and
 replays the committed entries after the snapshot.
 
-#### Bedrock storage
-
-`ballot::storage::BedrockStorage` keeps the same state in [Bedrock](https://github.com/DanielMellen-University/Bedrock)'s raft log, one checksummed journal per node. It is behind the `bedrock` feature, so a default build still has no dependencies:
-
-```sh
-cargo test --features bedrock
-cargo build --release --features bedrock
-target/release/ballot-node --storage bedrock --id 1 --cluster cluster.conf --data-dir /var/lib/ballot/n1
-```
-
-The feature pulls Bedrock 1.0.0 as a Git dependency pinned to its `v1.0.0` tag. Each log entry goes into Bedrock as an opaque payload that carries Ballot's own entry encoding, so membership changes and client sessions in the log need nothing from Bedrock. Snapshots keep their member list. Bedrock holds the log in memory and has no file lock, so one process should own a data directory at a time.
-
-The election, replication, membership, snapshot, read-index and key-value tests have copies that run on Bedrock-backed nodes (`tests/bedrock_*.rs`), `tests/storage.rs` runs the storage suite on it, and `tests/bedrock_recovery.rs` covers torn, damaged and failed writes. Run them with `cargo test --features bedrock`.
-
 `tests/disk.rs` checks reopening, torn and damaged files, and a crash
 between saving a snapshot and trimming the log. `tests/restart.rs` crashes
 leaders, followers, majorities and whole clusters on disk, checking after
@@ -510,6 +509,8 @@ each other's ports over standard input, waits for a leader, replicates a
 write and reads it on the other nodes. It also kills the leader, checks the
 others elect a new one and keep accepting writes, and restarts the old leader
 from its data directory.
+
+Release history is in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

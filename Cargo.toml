@@ -1,9 +1,29 @@
 [package]
 name = "ballot"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
-description = "A distributed key-value store in Rust that uses the Raft consensus algorithm"
+description = "A distributed key-value store in Rust built on the Raft consensus algorithm"
 license = "MIT"
+publish = false
+repository = "https://github.com/DanielMellen-University/Ballot"
+readme = "README.md"
+keywords = ["raft", "consensus", "distributed", "key-value", "replication"]
+categories = ["database-implementations"]
+rust-version = "1.88"
+include = [
+    "src/**",
+    "tests/**",
+    "docs/**",
+    "scripts/**",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "DESIGN.md",
+    "ROADMAP.md",
+    "BACKLOG.md",
+    "Cargo.toml",
+    "Cargo.lock",
+]
 
 [dependencies]
 bedrock = { git = "https://github.com/DanielMellen-University/Bedrock", tag = "v1.0.0", optional = true }
