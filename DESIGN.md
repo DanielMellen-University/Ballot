@@ -14,10 +14,9 @@ It covers the full Raft scope: leader election, log replication, snapshots, addi
 | --- | --- |
 | Language | Rust |
 | Network | Deterministic simulated network for tests (seeded drop, delay, reorder) plus real TCP for demos |
-| Storage | Bedrock behind a storage trait; starts on an in-memory stand-in |
+| Storage | Storage trait with in-memory, disk and optional Bedrock backends |
 | Scope | Leader election, log replication, snapshots, membership changes, linearizable reads |
 
-These decisions only change if Daniel changes them. The order of backlog items can change.
 
 ## How it works
 
