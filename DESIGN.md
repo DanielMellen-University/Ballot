@@ -77,4 +77,4 @@ It covers the full Raft scope: leader election, log replication, snapshots, addi
 
 - Raft bugs are subtle and show up only under failures. The seeded simulator and safety checks are the main defense.
 - Membership changes are the hardest part of the full scope. Keep to one node at a time.
-- Two machines over real TCP adds firewall and address setup. Test TCP on one machine first.
+- Two machines over real TCP adds firewall and address setup.
