@@ -206,7 +206,9 @@ cargo build --release --features bedrock
 target/release/ballot-node --storage bedrock --id 1 --peers $PEERS --data-dir /var/lib/ballot/n1
 ```
 
-The feature pulls Bedrock 1.0.0 as a Git dependency pinned to its `v1.0.0` tag. Copies of the election, replication, membership, snapshot, read-index and key-value tests run on Bedrock-backed nodes (`tests/bedrock_*.rs`). Bedrock holds the log in memory and has no file lock, so one process should own a data directory at a time.
+The feature pulls Bedrock 1.0.0 as a Git dependency pinned to its `v1.0.0` tag. Each log entry goes into Bedrock as an opaque payload that carries Ballot's own entry encoding, so membership changes and client sessions in the log need nothing from Bedrock. Snapshots keep their member list. Bedrock holds the log in memory and has no file lock, so one process should own a data directory at a time.
+
+The election, replication, membership, snapshot, read-index and key-value tests have copies that run on Bedrock-backed nodes (`tests/bedrock_*.rs`), `tests/storage.rs` runs the storage suite on it, and `tests/bedrock_recovery.rs` covers torn, damaged and failed writes.
 
 ## Chaos tests
 
