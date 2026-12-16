@@ -4,6 +4,7 @@ version = "1.0.0"
 edition = "2024"
 description = "A distributed key-value store in Rust that uses the Raft consensus algorithm"
 license = "MIT"
+publish = false
 
 [dependencies]
 bedrock = { git = "https://github.com/DanielMellen-University/Bedrock", tag = "v1.0.0", optional = true }
