@@ -80,3 +80,18 @@ cargo run --release --bin ballot-sim -- --nodes 5 --seed 7 --lossy
 ```
 
 While the leader is down and the network is lossy, the other nodes can keep splitting the vote. If no new leader appears within 400 ticks, the simulation brings the crashed leader back early and says so in the output.
+
+## Deterministic network simulator
+
+`ballot::sim_network::SimNetwork` takes owned messages with sender and
+receiver IDs. Drive it from a test: `send` queues a message, `advance`
+moves simulated time, and `pop_ready` delivers one due message at a time.
+A healthy network delivers immediately in send order. Pass a seed to
+reproduce the same loss, delay and delivery order for the same operations.
+
+Tests can set a loss rate, add random delay, shuffle equal-tick deliveries,
+or block links in either direction. Partition changes affect messages sent
+or polled while their link is blocked. Pending messages on a blocked link
+are dropped when polled; healing it does not replay messages already lost.
+
+This transport uses no sockets, threads or wall clock.
