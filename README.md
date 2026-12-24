@@ -127,7 +127,8 @@ The launcher starts three real nodes on explicitly bound loopback addresses,
 lets the OS assign their ports, and points the client at those listeners.
 It writes and reads a synthetic key, stops one node, then writes and reads
 again with two of three nodes left. It closes only its own processes and
-removes only its own temporary data. No existing cluster is used.
+removes only its own temporary data. No existing cluster is used. See
+[TCP client commands](docs/TCP.md#client-commands) for the CLI modes.
 
 ## Two-machine demo
 
