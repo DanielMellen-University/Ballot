@@ -82,3 +82,12 @@ each other's ports over standard input, waits for a leader, replicates a
 write and reads it on the other nodes. It also kills the leader, checks the
 others elect a new one and keep accepting writes, and restarts the old leader
 from its data directory.
+
+## Reading a timeout
+
+A timed-out write is ambiguous: it may have reached the leader but its reply
+may have been lost. Read the key through the leader before deciding what to
+do next. A lagging `local-get` is not evidence that a committed write
+disappeared. If a disposable run fails repeatedly, verify matching peer
+lists, separate data directories, and loopback bindings before changing
+ports or starting new nodes.
