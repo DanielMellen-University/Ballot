@@ -38,11 +38,20 @@ does not link Bedrock.
 
 ## Run the simulation
 
-`ballot-sim` runs a cluster on the simulated network in one process and prints what happens: an election, writes and reads, a leader crash and restart, and a network split that heals. Time is counted in ticks. The same options always print the same story.
+The default seed elects a leader, writes keys, crashes and restarts the
+leader, partitions a follower, heals the partition, and compares the stores.
+The simulator uses ticks, so the same seed and options replay the same
+events. Try a five-node lossy run for a different election and delivery order:
 
 ```sh
-cargo run --release --bin ballot-sim
+target/release/ballot-sim --nodes 5 --seed 7 --lossy
 ```
+
+Run the default story with `cargo run --release --bin ballot-sim`. See
+[simulator options](docs/SIMULATION.md) for more.
+
+<details>
+<summary>Default simulator transcript (seed 1)</summary>
 
 ```text
 ballot simulation: 3 nodes, seed 1, reliable network
@@ -97,23 +106,7 @@ all 3 nodes agree on 4 keys: after-crash=still here count=3 during-split=written
 done: 232 ticks, 10 client requests
 ```
 
-The cut-off follower starts an election because it stops hearing from the leader, but it cannot win without the others. When the split heals, its newer term makes the old leader step down and a new election follows.
-
-Options:
-
-| Option | Meaning |
-| --- | --- |
-| `--nodes N` | Nodes in the cluster, 3 to 9 (default 3) |
-| `--seed N` | Seed for elections and the network (default 1) |
-| `--lossy` | Drop, delay, duplicate and reorder some messages |
-| `--no-crash` | Skip crashing and restarting the leader |
-| `--no-partition` | Skip the network split |
-
-```sh
-cargo run --release --bin ballot-sim -- --nodes 5 --seed 7 --lossy
-```
-
-While the leader is down and the network is lossy, the other nodes can keep splitting the vote. If no new leader appears within 400 ticks, the simulation brings the crashed leader back early and says so in the output.
+</details>
 
 ## Run three nodes on one machine
 
