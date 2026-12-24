@@ -1,8 +1,8 @@
 # Ballot
 
-Ballot is a distributed key-value store written in Rust. It keeps several copies of the data on different nodes and uses the Raft consensus algorithm to keep them in sync. A write counts only once a majority of nodes has stored it, so the store keeps serving reads and writes when a minority of nodes crash or the network drops, delays or reorders messages.
+Ballot is a small distributed key-value store in Rust. A cluster elects a leader, replicates writes through Raft, and keeps accepting requests while a majority of its current members can communicate. It includes a TCP node and client, plus a deterministic simulator that makes elections and failures easy to see.
 
-It is written in stable Rust with no dependencies by default. An optional feature stores node state in [Bedrock](https://github.com/DanielMellen-University/Bedrock) instead of Ballot's own files.
+The default storage backend has no runtime dependencies beyond Rust's standard library. The optional [Bedrock](https://github.com/DanielMellen-University/Bedrock) backend uses the same Raft engine with a different persistence layer.
 
 ## Features
 
