@@ -18,3 +18,17 @@ The default suites take about 15 seconds in a debug build. A longer run over fre
 ```sh
 cargo test --release --features bedrock --test chaos -- --ignored --nocapture
 ```
+
+## What the default checks cover
+
+- `cargo test --locked` runs normal tests. The fixed chaos seeds exercise
+  crash and network faults, membership changes, and agreement after healing.
+- `cargo test --locked --features bedrock` exercises the alternate storage
+  adapter in addition to the usual cases. The workflow also checks formatting
+  and lints both feature configurations.
+- `tests/tcp_cluster.rs` starts real processes on loopback with OS-assigned
+  ports and exercises failover. The namespace rehearsal can skip when Linux
+  network namespace tooling is unavailable; a green suite is not proof
+  that rehearsal ran on every host.
+- The documented demo is a small repeatable smoke, not a throughput test or
+  an exhaustive distributed-systems safety proof.
