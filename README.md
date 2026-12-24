@@ -167,7 +167,9 @@ The library exposes the Raft node, the key-value store, the storage backends and
 ## Known limits
 
 - The member list of a TCP cluster is fixed by `--peers` or `--cluster` when the cluster first starts. Adding and removing members works in the simulator, but is not wired up over the network.
-- There is no authentication or encryption. Run nodes on a trusted network.
+- There is no authentication or encryption. Use loopback for demos and keep real clusters on a network you control. The wire protocol is plain TCP.
+- A three-node cluster can lose one node and keep committing, but a single surviving member cannot safely acknowledge a write. Clients can time out during a leader election.
+- Ordinary writes sync disk by default. The `--buffered` flag is for process-kill tests, not a power-loss durability promise.
 - Keys and values are text on the command line. The store itself handles arbitrary bytes.
 
 ## How it works
