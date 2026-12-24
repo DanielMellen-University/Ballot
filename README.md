@@ -2,21 +2,19 @@
 
 [![Rust CI](https://github.com/DanielMellen-University/Ballot/actions/workflows/rust.yml/badge.svg?branch=main)](https://github.com/DanielMellen-University/Ballot/actions/workflows/rust.yml) [![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Ballot is a small distributed key-value store in Rust. A cluster elects a leader, replicates writes through Raft, and keeps accepting requests while a majority of its current members can communicate. It includes a TCP node and client, plus a deterministic simulator that makes elections and failures easy to see.
+Ballot is a small distributed key-value store in Rust. A cluster elects a leader, replicates writes through Raft, and can keep serving requests after an election as long as a majority of its current members can communicate. It includes a TCP node and client, plus a deterministic simulator that makes elections and failures easy to see.
 
-The default storage backend has no runtime dependencies beyond Rust's standard library. The optional [Bedrock](https://github.com/DanielMellen-University/Bedrock) backend uses the same Raft engine with a different persistence layer.
+The default build has no third-party Rust dependencies enabled. The optional [Bedrock](https://github.com/DanielMellen-University/Bedrock) backend uses the same Raft engine with a different persistence layer.
 
 ## Features
 
-- **Leader election and log replication.** Nodes elect one leader per term, and the leader copies each write to the other nodes.
-- **Key-value store.** `put`, `get` and `delete`, with client ids and sequence numbers so a retried request is applied once.
-- **Linearizable reads.** Reads go through ReadIndex, so a read never returns a value older than a write that already finished.
-- **Persistence.** Each node saves its term, vote and log before replying, and recovers from its files after a restart.
-- **Snapshots and log compaction.** Nodes fold old log entries into snapshots and send snapshots to followers that fell behind.
-- **Membership changes.** Nodes can be added and removed one at a time while the cluster runs (in the simulator; see [Known limits](#known-limits)).
-- **Real TCP.** Nodes run as separate processes and talk over TCP, on one machine or across machines.
-- **Deterministic simulation.** A seeded simulated network with drops, delay, reordering, duplicates, partitions, crashes and restarts.
-- **Chaos tests.** Many seeds of random faults, checking Raft's safety rules after every tick.
+- Raft elections, log replication and majority commits.
+- `put`, `get`, and `del`, with client IDs and sequence numbers for retry
+  deduplication. Normal reads use ReadIndex; a local read is diagnostic only.
+- Disk recovery, snapshots, and follower catch-up. The optional Bedrock
+  adapter persists the same entries through a separate journal.
+- Real TCP nodes and a deterministic simulator. Dynamic membership is
+  exercised in simulation, not exposed by the TCP server.
 
 ## Build and test
 
