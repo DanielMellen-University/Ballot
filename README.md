@@ -125,26 +125,16 @@ removes only its own temporary data. No existing cluster is used. See
 
 ## Two-machine demo
 
-The demo splits one cluster across two machines: two nodes on machine A and one on machine B. It shows that a write made on one machine is read on the other, that killing a node leaves a majority serving, and that a restarted node catches up.
+The [two-machine guide](docs/two-machine-demo.md) shows a private-network
+layout with two nodes on one machine and one on another. It describes
+connection checks, killing a node, and watching a restarted node catch up.
+On December 15, 2026, the demo passed on two virtual machines on one host;
+that historical run is separate from this loopback demo.
 
-The short version, with the full steps, ports and firewall rules in [docs/two-machine-demo.md](docs/two-machine-demo.md):
-
-1. Build the same commit with `cargo build --release` on both machines.
-2. Set `BALLOT_HOST_A` and `BALLOT_HOST_B` to the two addresses, the same way on both machines.
-3. Run `scripts/two-machine-demo.sh check a` on A and `check b` on B.
-4. Start the nodes with `scripts/two-machine-demo.sh start a` on A and `start b` on B.
-5. Write on A with `scripts/two-machine-demo.sh put greeting hello`, and read on B with `get greeting` and `local-get 3 greeting`.
-6. Kill a node with `scripts/two-machine-demo.sh kill 1`, check that writes still work, then bring it back with `restart 1`.
-7. Stop with `scripts/two-machine-demo.sh stop` on each machine.
-
-Without a second machine, the same steps run on one machine:
-
-```sh
-scripts/two-machine-demo.sh local
-scripts/netns-rehearsal.sh
-```
-
-`local` puts the two sides on 127.0.0.1 and 127.0.0.2. `netns-rehearsal.sh` gives each side its own Linux network namespace joined by a virtual cable. Both end in `PASS` and run as part of `cargo test`. On December 15, 2026, the demo passed on two virtual machines running on one host, at commit f90a1c97. A write on the first VM was read on the second, and killing a node left a majority serving.
+Use the disposable loopback demo to try the project locally. The advanced
+network guide is not an internet deployment recipe: this service has no
+authentication or encryption, and a node binds all interfaces unless
+`--listen` says otherwise.
 
 ## Bedrock storage
 
