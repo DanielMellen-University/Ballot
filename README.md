@@ -108,7 +108,7 @@ done: 232 ticks, 10 client requests
 
 ## Run three nodes on one machine
 
-With Python 3 and the release binaries from the quick start:
+On Linux, with Python 3 and the release binaries from the quick start:
 
 ```sh
 python3 docs/loopback-demo.py
@@ -118,7 +118,8 @@ The launcher starts three real nodes on explicitly bound loopback addresses,
 lets the OS assign their ports, and points the client at those listeners.
 It writes and reads a synthetic key, stops one node, then writes and reads
 again with two of three nodes left. It closes only its own processes and
-removes only its own temporary data. No existing cluster is used.
+removes only its own temporary data. No existing cluster is used. The launcher watches Unix subprocess pipes and
+is not supported on native Windows.
 
 ![Real Ballot terminal session: the client writes and reads a synthetic key before and after one node stops; the demo ends with PASS.](docs/ballot-loopback.png)
 

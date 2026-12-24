@@ -6,7 +6,9 @@
 
 Pass the complete address list of a cluster you started as `--nodes`, or
 give the same cluster file to the client and nodes with `--cluster`.
-The disposable [launcher](loopback-demo.py) gathers its own dynamic list.
+The disposable [Linux launcher](loopback-demo.py) gathers its own dynamic
+list. It uses Python selectors on subprocess pipes, which native Windows
+selectors do not support.
 
 | Command | What it asks for |
 | --- | --- |
