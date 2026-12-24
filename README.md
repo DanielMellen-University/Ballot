@@ -196,6 +196,18 @@ The library exposes the Raft node, the key-value store, the storage backends and
 
 ## How it works
 
+```mermaid
+flowchart LR
+    Client["ballot-client"] -->|"TCP request"| Adapter["NetNode + TCP transport"]
+    Simulator["ballot-sim / seeded network"] -->|"simulated messages"| Engine["Raft engine"]
+    Adapter -->|"commands and peer frames"| Engine
+    Engine -->|"committed entries"| KV["key-value state machine"]
+    Engine -->|"term, vote, log, snapshot"| Storage["storage backend"]
+    KV -->|"snapshot and client sessions"| Storage
+    Storage --> Disk["DiskStorage (default)"]
+    Storage --> Bedrock["BedrockStorage (feature)"]
+```
+
 The sections below describe the main modules. [DESIGN.md](DESIGN.md) explains the design decisions, [ROADMAP.md](ROADMAP.md) lists the milestones, and [BACKLOG.md](BACKLOG.md) is the ranked feature list.
 
 ### Raft roles and terms
