@@ -66,3 +66,40 @@ InstallSnapshot messages, and a whole cluster restarting from snapshots plus
 log tails. `tests/kv.rs` runs the fault workloads with snapshots every one
 to eight entries, in memory and on disk, and checks every answer is still
 linearizable.
+
+## Membership changes
+
+`Raft::add_server` and `Raft::remove_server` change the cluster one node at a
+time while it runs. On a `RaftCluster`, `add_node` first puts a new node on
+the network and `add_server` and `remove_server` ask the current leader.
+
+- The member list is a `Command::Membership` log entry. A node uses the
+  latest one in its log as soon as it is appended, and counts votes and
+  acknowledgements against that list.
+- The leader runs one change at a time. It refuses a new one with
+  `ChangeError::Busy` until the last entry has committed, and a new leader
+  first needs an entry from its own term to commit. `Raft::propose` refuses
+  Membership commands so every change goes through these checks.
+- A new node starts as a learner. The leader sends it the log, or a snapshot,
+  without counting it, and adds it once it holds everything committed. A
+  learner that stops answering is dropped after `CATCH_UP_TIMEOUT` ticks.
+  `Raft::joining` builds a node with no members, which never campaigns until
+  a Membership entry names it.
+- A snapshot carries the member list as of its last entry, so a node that
+  loads it or restarts from it knows its members without the replaced log
+  entries. `DiskStorage` reads snapshots written before this field existed.
+- A leader that removes itself keeps leading without counting itself, then
+  steps down once the change commits. A node that is not in its own list never
+  campaigns.
+- A node that heard from a leader within the minimum election timeout, and a
+  leader, ignore vote requests. A removed node that never heard about its
+  removal cannot depose the leader by campaigning.
+
+`tests/membership.rs` adds and removes nodes while writes, snapshots, drops,
+delay, partitions, crashes and restarts go on, across 300 seeds. After every
+tick it checks that no term has two leaders and that every node agrees on every
+committed entry, and at the end that each committed change moved the cluster by
+exactly one node and that the healed cluster still commits writes. It also
+covers a leader removing itself, a removed node that never hears about it, a
+new node catching up from a snapshot, and members surviving a restart from
+disk.
