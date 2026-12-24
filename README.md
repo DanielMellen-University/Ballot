@@ -1,5 +1,7 @@
 # Ballot
 
+[![Rust CI](https://github.com/DanielMellen-University/Ballot/actions/workflows/rust.yml/badge.svg?branch=main)](https://github.com/DanielMellen-University/Ballot/actions/workflows/rust.yml) [![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Ballot is a small distributed key-value store in Rust. A cluster elects a leader, replicates writes through Raft, and keeps accepting requests while a majority of its current members can communicate. It includes a TCP node and client, plus a deterministic simulator that makes elections and failures easy to see.
 
 The default storage backend has no runtime dependencies beyond Rust's standard library. The optional [Bedrock](https://github.com/DanielMellen-University/Bedrock) backend uses the same Raft engine with a different persistence layer.
@@ -514,4 +516,4 @@ Release history is in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
-MIT
+[MIT](LICENSE).
