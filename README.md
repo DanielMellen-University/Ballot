@@ -160,7 +160,10 @@ To use Ballot from another Rust program, add it as a Git dependency:
 ballot = { git = "https://github.com/DanielMellen-University/Ballot" }
 ```
 
-The library exposes the Raft node, the key-value store, the storage backends and the simulated network. The [module list](#how-it-works) below describes each one.
+The library exposes the Raft node, key-value state machine, storage
+backends and simulator. Pin a revision in your own dependency declaration
+when you need reproducible builds. The [architecture below](#how-it-works)
+shows how these pieces fit together.
 
 ## Known limits
 
