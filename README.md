@@ -117,64 +117,17 @@ While the leader is down and the network is lossy, the other nodes can keep spli
 
 ## Run three nodes on one machine
 
-Each `ballot-node` is one cluster member. Start three of them in one terminal:
+With Python 3 and the release binaries from the quick start:
 
 ```sh
-PEERS=1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003
-for id in 1 2 3; do
-  target/release/ballot-node --id $id --peers $PEERS --data-dir /tmp/ballot/n$id &
-done
+python3 docs/loopback-demo.py
 ```
 
-Then use `ballot-client` from another terminal:
-
-```sh
-target/release/ballot-client --nodes $PEERS put greeting hello
-target/release/ballot-client --nodes $PEERS get greeting
-target/release/ballot-client --nodes $PEERS local-get 2 greeting
-target/release/ballot-client --nodes $PEERS del greeting
-```
-
-`put` and `del` print `OK`. `get` prints the value, or `(nil)` and exit code 3 when the key does not exist. `local-get N KEY` reads node N's own copy, which can trail the leader for a moment.
-
-Stop one node and the other two keep working, since two of three is a majority:
-
-```sh
-kill %1
-target/release/ballot-client --nodes $PEERS put after kill
-target/release/ballot-client --nodes $PEERS get greeting
-```
-
-Stop the rest with `kill` or `pkill ballot-node`. Each node keeps its state in its `--data-dir`, so starting it again with the same arguments picks up where it left off. Delete `/tmp/ballot` to start over.
-
-### Client shell
-
-`shell` reads commands from standard input, one per line, which is handy for typing several commands or piping a script:
-
-```sh
-target/release/ballot-client --nodes $PEERS shell
-```
-
-```text
-ballot> put greeting "hello there"
-OK
-ballot> get greeting
-hello there
-ballot> exit
-```
-
-The prompt appears only when input is a terminal. Quotes keep spaces inside a key or value, and `help` lists the commands.
-
-### Client exit codes
-
-| Code | Meaning |
-| --- | --- |
-| 0 | Done |
-| 1 | No node answered in time, or a node sent a bad reply |
-| 2 | The command line is wrong |
-| 3 | The key does not exist (`get` and `local-get`) |
-
-A request that times out may still commit later.
+The launcher starts three real nodes on explicitly bound loopback addresses,
+lets the OS assign their ports, and points the client at those listeners.
+It writes and reads a synthetic key, stops one node, then writes and reads
+again with two of three nodes left. It closes only its own processes and
+removes only its own temporary data. No existing cluster is used.
 
 ## Two-machine demo
 
