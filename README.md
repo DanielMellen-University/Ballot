@@ -18,24 +18,23 @@ The default storage backend has no runtime dependencies beyond Rust's standard l
 - **Deterministic simulation.** A seeded simulated network with drops, delay, reordering, duplicates, partitions, crashes and restarts.
 - **Chaos tests.** Many seeds of random faults, checking Raft's safety rules after every tick.
 
-## Requirements
-
-- Rust 1.88 or newer. Ballot uses let chains, which need 1.88.
-- `bash` and the usual system tools for the demo scripts.
-- For the Bedrock feature, network access to fetch Bedrock from GitHub on the first build.
-
 ## Build and test
 
-Get Ballot from its Git repository:
+Use Rust 1.88 or newer. The simulator does not open sockets and does not
+need a cluster, configuration file, or data directory.
 
 ```sh
 git clone https://github.com/DanielMellen-University/Ballot.git
 cd Ballot
-cargo build --release
-cargo test
+cargo build --release --locked
+cargo test --locked
+target/release/ballot-sim --nodes 3 --seed 1
 ```
 
-The programs are `target/release/ballot-sim`, `target/release/ballot-node` and `target/release/ballot-client`. Every program prints its options with `--help`.
+The build produces `ballot-sim`, `ballot-node`, and `ballot-client` in
+`target/release/`. Each binary has `--help`. Cargo may fetch the pinned
+optional dependency's Git metadata on a clean checkout; the default binary
+does not link Bedrock.
 
 ## Run the simulation
 
