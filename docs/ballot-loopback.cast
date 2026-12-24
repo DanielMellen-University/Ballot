@@ -1,0 +1,13 @@
+{"version": 2, "width": 80, "height": 13, "title": "Ballot loopback cluster"}
+[0.01969, "o", "\u001b[?2004h$ "]
+[0.02408, "o", "python3 docs/loopback-demo.py\r\n\u001b[?2004l\r"]
+[0.19158, "o", "Ballot: three TCP nodes on loopback (OS-assigned ports)\r\n"]
+[0.44399, "o", "put demo:greeting hello -> OK\r\n"]
+[0.49589, "o", "get demo:greeting -> hello\r\n"]
+[0.55996, "o", "stopped n1; two of three nodes remain\r\n"]
+[0.60366, "o", "put demo:greeting still-here -> OK\r\n"]
+[0.6414, "o", "get demo:greeting -> still-here\r\nPASS: writes and reads worked with one node stopped.\r\n"]
+[0.77177, "o", "Demo processes and temporary data are gone.\r\n"]
+[1.02207, "o", "\u001b[?2004h$ "]
+[1.02591, "o", "exit\r\n\u001b[?2004l\r"]
+[1.02597, "o", "exit\r\n"]

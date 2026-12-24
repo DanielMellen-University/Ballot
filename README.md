@@ -120,7 +120,12 @@ The launcher starts three real nodes on explicitly bound loopback addresses,
 lets the OS assign their ports, and points the client at those listeners.
 It writes and reads a synthetic key, stops one node, then writes and reads
 again with two of three nodes left. It closes only its own processes and
-removes only its own temporary data. No existing cluster is used. See
+removes only its own temporary data. No existing cluster is used.
+
+![Real Ballot terminal session: the client writes and reads a synthetic key before and after one node stops; the demo ends with PASS.](docs/ballot-loopback.png)
+
+The image is the final frame of a [recorded terminal session](docs/ballot-loopback.cast)
+from the loopback launcher, not a simulated transcript. See
 [TCP client commands](docs/TCP.md#client-commands) for the CLI modes.
 
 ## Two-machine demo
