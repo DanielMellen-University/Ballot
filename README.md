@@ -188,7 +188,7 @@ flowchart LR
     Storage --> Bedrock["BedrockStorage (feature)"]
 ```
 
-The sections below describe the main modules. [DESIGN.md](DESIGN.md) explains the design decisions, [ROADMAP.md](ROADMAP.md) lists the milestones, and [BACKLOG.md](BACKLOG.md) is the ranked feature list.
+The sections below describe the main modules. [DESIGN.md](DESIGN.md) explains the design decisions, and [ROADMAP.md](ROADMAP.md) lists the milestones.
 
 - **Architecture references:**
   - [Raft roles and terms](docs/RAFT.md#raft-roles-and-terms): persisted roles, terms and quorum boundaries.
