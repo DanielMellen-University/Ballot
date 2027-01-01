@@ -20,7 +20,6 @@ include = [
     "CHANGELOG.md",
     "DESIGN.md",
     "ROADMAP.md",
-    "BACKLOG.md",
     "Cargo.toml",
     "Cargo.lock",
 ]
